@@ -34,6 +34,15 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual([item['status'] for item in value['runtime']['components']], ['ok'] * 5)
         self.assertEqual(value['runtime']['container']['uptime_seconds'], 60)
 
+    def test_service_alert_preserves_mail_status_but_not_internal_stop_identity(self):
+        self.files['monitor-status.json'].update(status='warning', alerts=[{
+            'code': 'service_unavailable', 'label': '证书管理服务中断', 'since': iso(self.now),
+            'message': '请检查管理服务', 'notification_status': 'failed', 'instance': 'a' * 64}])
+        alert = self.read()['monitor']['alerts'][0]
+        self.assertEqual(alert['code'], 'service_unavailable')
+        self.assertEqual(alert['notification_status'], 'failed')
+        self.assertNotIn('instance', alert)
+
     def test_stale_runtime_cannot_display_old_green_health(self):
         self.now += RUNTIME_TTL + 1
         value = self.read()

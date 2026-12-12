@@ -101,7 +101,7 @@ def snapshot(home, read, sanitize, settings, current=None):
     if isinstance(raw_alerts, list):
         for item in raw_alerts[:20]:
             if not isinstance(item, dict) or item.get('code') not in (
-                    'task_missed', 'certificate_expiry', 'clock_anomaly', 'source_unavailable'):
+                    'task_missed', 'certificate_expiry', 'clock_anomaly', 'source_unavailable', 'service_unavailable'):
                 continue
             alerts.append({'code': item['code'], 'label': text(item.get('label'), 100),
                            'since': iso(item.get('since')), 'message': text(item.get('message')),

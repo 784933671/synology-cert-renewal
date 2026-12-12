@@ -2,6 +2,7 @@
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -19,14 +20,14 @@ from urllib.parse import urlsplit
 if __package__:
     from .access_policy import read_policy, initialize_policy, write_policy, write_applied
     from .network_guard import NetworkGuard, GuardError, validate_network
-    from .tls_sync import sync_tls, TLSBusy
+    from .tls_sync import sync_tls, validate_cached_tls, TLSBusy
     from . import monitor as health_monitor
     from .container_project import load_project, project_compose
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from access_policy import read_policy, initialize_policy, write_policy, write_applied
     from network_guard import NetworkGuard, GuardError, validate_network
-    from tls_sync import sync_tls, TLSBusy
+    from tls_sync import sync_tls, validate_cached_tls, TLSBusy
     import monitor as health_monitor
     from container_project import load_project, project_compose
 
@@ -35,6 +36,7 @@ MANAGED_LABEL = 'io.github.784933671.certweb.managed'
 DEFAULT_CONFIG = Path('/usr/local/share/synology-cert-web/deployment.json')
 START_STABLE_SECONDS = 60
 PROJECT_BOOT_SECONDS = 30 * 60
+PROJECT_HEALTH_GRACE = 120
 STARTUP_CHECK_RETRY_SECONDS = 60
 SCHEDULE_SYNC_SECONDS = 60
 SCHEDULE_SYNC_TIMEOUT = 120
@@ -131,6 +133,10 @@ class Deployment:
         self.project_boot = None
         self.compose_project = 'synology-cert-web'
         self.project_granted = False
+        self.granted_instance = None
+        self.start_target = None
+        self.pending_stop = None
+        self.unhealthy_since = None
         self.access_path = self.home / 'access/access.json'
         self.guard = NetworkGuard(config['bind'], config['networks'], config['denied'], config['port'])
         self.bridge = None
@@ -177,6 +183,7 @@ class Deployment:
             return
         if not ready:
             self.project_granted = False
+            self.granted_instance = None
         path = self.home / 'bridge/project-ready.json'
         descriptor, temporary = tempfile.mkstemp(prefix='.project-ready-', dir=str(path.parent))
         try:
@@ -211,30 +218,19 @@ class Deployment:
         if previous.get('boot_id') != boot_id:
             self.project_boot = (boot_id, self.clock() + PROJECT_BOOT_SECONDS - uptime)
 
-    def start_project_at_boot(self, running):
+    def finish_project_boot(self):
         if self.project_boot is None:
-            return running
-        boot_id, deadline = self.project_boot
-        if self.clock() >= deadline:
-            self.project_boot = None
-            return running
-        if not running:
-            self.phase = 'start'
-            if not self.report('starting', '开机启动条件已稳定，正在启动现有 Container Manager 项目。'):
-                return False
-            self.compose('start', 'certweb')
-            self.observed_container = self.container()
-            state = (self.observed_container or {}).get('State', {})
-            if not state.get('Running') or state.get('Restarting'):
-                raise RuntimeError('项目容器启动后未保持运行')
-            self.started = True
-            self.report('running', '已在 DSM 开机时启动 Container Manager 项目。')
+            return
+        boot_id, _ = self.project_boot
         self.project_boot = None
         try:
             health_monitor.write_json(self.home / 'project-boot.json', {'boot_id': boot_id}, os.geteuid())
         except (OSError, ValueError):
             self.report('running', '项目已运行，写入本次开机记录失败。')
-        return True
+
+    def poll_interval(self):
+        # 保留 25 秒租约，已授权项目更早开始下一轮校验。
+        return 5 if self.project and self.project_granted and self.started else 10
 
     def container(self):
         result = subprocess.run(['/usr/local/bin/docker', 'inspect', CONTAINER], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=15)
@@ -267,6 +263,7 @@ class Deployment:
         return item
 
     def stop_container(self):
+        target = current = None
         try:
             self.project_ready(False)
         except OSError:
@@ -274,16 +271,200 @@ class Deployment:
             self.project_granted = False
         try:
             container = self.container()
-            if container and container.get('State', {}).get('Running'):
-                self.command(['/usr/local/bin/docker', 'stop', '-t', '20', CONTAINER], timeout=30)
+            if (container and container.get('State', {}).get('Running')
+                    and (self.start_target is None or container.get('Id') == self.start_target)):
+                target = container
+                identifier = target.get('Id', '')
+                name = identifier if isinstance(identifier, str) and re.fullmatch(r'[a-f0-9]{64}', identifier) else CONTAINER
+                self.command(['/usr/local/bin/docker', 'stop', '-t', '20', name], timeout=30)
                 current = self.container()
-                if current and current.get('State', {}).get('Running'):
+                if current and current.get('Id') == target.get('Id') and current.get('State', {}).get('Running'):
                     raise RuntimeError('管理容器仍在运行')
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            if not self.emergency_stop():
-                raise RuntimeError('无法确认管理容器已关闭')
+            # Docker 返回超时并不表示 stop 没有生效。先核验同一代实例，避免误杀新进程。
+            if target and self.project:
+                try:
+                    current = self.container()
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    current = None
+            if not current or (current['State'].get('Running') and self.same_generation(target, current)):
+                if self.start_target and (self.last_container or {}).get('Id') != self.start_target:
+                    raise RuntimeError('项目实例已变更，取消停止操作')
+                if not self.emergency_stop():
+                    raise RuntimeError('无法确认管理容器已关闭')
+                if target and self.project:
+                    # 紧急停止已确认，但 Docker 可能还不可用。仅在本进程保留待核对的启动代。
+                    try:
+                        current = self.container()
+                    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                        current = None
+                    if not current:
+                        if self.phase != 'shutdown' and self.project_uses_readiness_gate(target):
+                            self.pending_stop = self.project_instance(target)
+                            if self.pending_stop:
+                                attempts = self.project_record().get('attempts', 0)
+                                self.save_project_status('failed', self.pending_stop, attempts)
+                        raise RuntimeError('等待 Docker 确认保护停机的容器身份')
+                    if current['State'].get('Running') and self.same_generation(target, current):
+                        raise RuntimeError('管理容器仍在运行')
         self.started = False
         self.ready_since = None
+        if (target and current and self.same_generation(target, current)
+                and current['State'].get('Running') is False and not current['State'].get('Restarting')):
+            return current
+        return None
+
+    @staticmethod
+    def same_generation(before, after):
+        return (before.get('Id') == after.get('Id')
+                and before['State'].get('StartedAt') == after['State'].get('StartedAt'))
+
+    @staticmethod
+    def project_instance(item, *, start_only=False):
+        """同一容器再次启停后，旧的保护停机记录也应失效。"""
+        state = (item or {}).get('State', {})
+        identifier = (item or {}).get('Id')
+        started = state.get('StartedAt')
+        finished = '' if start_only or state.get('Running') else state.get('FinishedAt')
+        if (not isinstance(identifier, str) or not re.fullmatch(r'[a-f0-9]{64}', identifier)
+                or not isinstance(started, str) or not started or not isinstance(finished, str)
+                or not start_only and not state.get('Running') and not finished):
+            return None
+        return hashlib.sha256(json.dumps([identifier, started, finished]).encode()).hexdigest()
+
+    def project_record(self):
+        try:
+            return health_monitor.project_service(self.home, os.geteuid())
+        except (OSError, ValueError):
+            # 记录不可核验时不能靠猜测启动项目。
+            self.project_boot = None
+            return {}
+
+    def save_project_status(self, status, instance, attempts=0):
+        record = {'version': 1, 'status': status, 'instance': instance, 'attempts': attempts}
+        try:
+            health_monitor.write_json(self.home / 'project-service.json', record, os.geteuid())
+            return True
+        except (OSError, ValueError):
+            self.report('waiting', '无法保存管理服务状态，暂停自动恢复，请检查存储权限。')
+            return False
+
+    def protective_stop(self):
+        stopped = self.stop_container()
+        if self.project and isinstance(stopped, dict) and self.project_uses_readiness_gate(stopped):
+            instance = self.project_instance(stopped)
+            if instance:
+                self.record_protective_stop(instance)
+
+    def record_protective_stop(self, instance):
+        self.pending_stop = None
+        self.unhealthy_since = None
+        previous = self.project_record()
+        attempts = previous.get('attempts', 0) if previous.get('status') in ('protected', 'failed') else 0
+        status = 'failed' if attempts >= health_monitor.PROJECT_RETRIES else 'protected'
+        self.save_project_status(status, instance, attempts)
+
+    def observe_project(self, item, running):
+        """只恢复已确认由本服务停止的同一实例。外部停止、换容器均取消旧授权。"""
+        if running:
+            self.pending_stop = None
+            return None
+        instance = self.project_instance(item)
+        if not instance:
+            return None
+        if self.pending_stop:
+            if (self.project_instance(item, start_only=True) == self.pending_stop
+                    and item['State'].get('Running') is False and not item['State'].get('Restarting')
+                    and self.project_uses_readiness_gate(item)):
+                self.record_protective_stop(instance)
+            self.pending_stop = None
+        previous = self.project_record()
+        if previous.get('instance') == instance:
+            if previous['status'] in ('protected', 'failed', 'manual'):
+                if previous['status'] != 'protected':
+                    self.project_boot = None
+                return previous if previous['status'] == 'protected' else None
+        if self.project_boot and not self.started and previous.get('status') not in ('manual', 'protected', 'failed'):
+            if self.clock() < self.project_boot[1]:
+                return {'status': 'boot', 'instance': instance, 'attempts': 0}
+            self.project_boot = None
+            self.save_project_status('failed', instance)
+            return None
+        self.unhealthy_since = None
+        self.project_boot = None
+        state = item['State']
+        abnormal = state.get('OOMKilled') is True or state.get('ExitCode') not in (None, 0, 143)
+        self.save_project_status('failed' if abnormal else 'manual', instance)
+        return None
+
+    def recover_project(self, record):
+        self.phase = 'start'
+        attempt = record['attempts'] + 1
+        boot = record['status'] == 'boot'
+        if attempt > health_monitor.PROJECT_RETRIES or self.stopping:
+            return False
+        if not self.report('starting', '开机启动条件已稳定，正在启动现有 Container Manager 项目。' if boot
+                           else '保护停机后环境已稳定，正在恢复原 Container Manager 项目。'):
+            self.project_ready(False)
+            return False
+        item = self.container()
+        if (self.stopping or self.project_instance(item) != record['instance'] or item['State'].get('Running') is not False
+                or not self.project_uses_readiness_gate(item) or item['State'].get('Restarting')):
+            self.project_boot = None
+            self.project_ready(False)
+            self.ready_since = None
+            return False
+        status = 'failed' if attempt == health_monitor.PROJECT_RETRIES else 'protected'
+        if not boot and not self.save_project_status(status, record['instance'], attempt):
+            self.project_ready(False)
+            self.ready_since = None
+            return False
+        # Compose 按服务名定位可能选中刚换上的同名容器。启动和异常清理均绑定核验过的 ID。
+        self.start_target = item['Id']
+        try:
+            self.command(['/usr/local/bin/docker', 'start', self.start_target], timeout=90)
+            self.observed_container = self.container()
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired):
+            if boot:
+                self.save_project_status(status, record['instance'], attempt)
+            raise
+        state = (self.observed_container or {}).get('State', {})
+        if (not state.get('Running') or state.get('Restarting')
+                or self.observed_container.get('Id') != item.get('Id')
+                or not self.project_uses_readiness_gate(self.observed_container)):
+            exited = self.project_instance(self.observed_container)
+            if (exited and exited != record['instance'] and not state.get('Running')
+                    and self.observed_container.get('Id') == item.get('Id')):
+                self.save_project_status('failed', exited, attempt)
+            elif boot:
+                self.save_project_status(status, record['instance'], attempt)
+            raise RuntimeError('项目启动未确认')
+        self.started = True
+        self.report('running', '原项目已启动，等待 HTTPS 健康检查。')
+        return True
+
+    def check_project_health(self):
+        item = self.observed_container
+        instance = self.project_instance(item)
+        if item and not item['State'].get('Running'):
+            return
+        previous = self.project_record()
+        if not instance:
+            if previous.get('status') != 'healthy':
+                return
+            instance = previous['instance']
+        health = (item or {}).get('State', {}).get('Health') or {}
+        if self.project_granted and isinstance(health, dict) and health.get('Status') == 'healthy':
+            self.unhealthy_since = None
+            status = 'healthy'
+        else:
+            if self.unhealthy_since is None:
+                self.unhealthy_since = self.clock()
+            if self.clock() - self.unhealthy_since < PROJECT_HEALTH_GRACE:
+                return
+            status = 'failed'
+        if previous.get('instance') != instance or previous.get('status') != status:
+            self.save_project_status(status, instance, 0 if status == 'healthy' else previous.get('attempts', 0))
 
     def emergency_stop(self):
         item = self.last_container or {}
@@ -571,7 +752,7 @@ class Deployment:
         self.phase = 'bridge'
         if self.bridge is not None:
             self.report('stopping', '群晖桥接进程已退出，正在停止管理容器并重建桥接。')
-            self.stop_container()
+            self.protective_stop()
         else:
             self.report('starting', '正在启动群晖桥接，管理容器须等待环境连续稳定。')
         log_path = self.home / 'bridge.log'
@@ -669,7 +850,7 @@ class Deployment:
                 reason = '防火墙原子修复未确认' if attempted else '检测到管理入口防火墙规则变化'
                 self.report('stopping', reason + self.firewall_detail(repair_failure or failure) + '，正在停止管理容器后修复规则。')
                 try:
-                    self.stop_container()
+                    self.protective_stop()
                 finally:
                     # 保留修复前证据；归档失败不能妨碍关闭不安全的入口。
                     self.record_firewall_failure(failure)
@@ -719,6 +900,7 @@ class Deployment:
             item = self.container()
             self.observed_container = item
             running = bool(item and item.get('State', {}).get('Running') and not item['State'].get('Restarting'))
+            recovery = self.observe_project(item, running) if self.project else None
             if running:
                 self.started = True
                 if not self.project or self.project_granted:
@@ -731,6 +913,11 @@ class Deployment:
                             '检测到管理容器因内存不足退出，等待环境连续稳定后重新启动。'
                             if item and item.get('State', {}).get('OOMKilled') is True
                             else '检测到管理容器已退出，等待环境连续稳定后重新启动。')
+            if (not tls_ready and self.project and self.project_granted and running and self.granted_instance
+                    and self.granted_instance == self.project_instance(item) and self.project_uses_readiness_gate(item)):
+                self.phase = 'tls'
+                validate_cached_tls(self.home / 'tls', self.config['hostname'])
+                tls_ready = True
             if not tls_ready:
                 self.project_ready(False)
                 self.phase = 'tls'
@@ -768,10 +955,20 @@ class Deployment:
                 if self.stopping:
                     self.project_ready(False)
                     return
+                if recovery:
+                    if not has_gate or not self.recover_project(recovery):
+                        self.project_ready(False)
+                        self.ready_since = None
+                        return
+                    running = True
+                if self.stopping:
+                    self.project_ready(False)
+                    return
+                if running:
+                    self.finish_project_boot()
                 self.project_ready(True)
                 self.project_granted = True
-                if has_gate:
-                    running = self.start_project_at_boot(running)
+                self.granted_instance = self.project_instance(self.observed_container) if running else None
                 self.phase = 'running' if running else 'project'
                 self.report('running' if running else 'waiting', '管理服务由 Container Manager 项目托管。' if running
                             else '宿主条件已就绪，等待在 Container Manager 项目中启动容器。')
@@ -814,7 +1011,7 @@ class Deployment:
             self.report('stopping', reason + '，正在停止管理容器。')
             stopped = True
             try:
-                self.stop_container()
+                self.protective_stop()
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired):
                 stopped = False
             finally:
@@ -822,6 +1019,9 @@ class Deployment:
             self.report('blocked', reason + '，管理服务保持关闭，等待环境恢复稳定。' if stopped
                      else reason + '，且无法确认管理容器已关闭；请通过 NAS 检查。')
         finally:
+            self.start_target = None
+            if self.project:
+                self.check_project_health()
             self.publish_health()
 
     def serve(self):
@@ -845,7 +1045,7 @@ class Deployment:
                     self.start_monitor()
                     self.start_schedule_sync()
                     self.start_startup_check()
-                    for _ in range(10):
+                    for _ in range(self.poll_interval()):
                         if self.stopping:
                             break
                         time.sleep(1)

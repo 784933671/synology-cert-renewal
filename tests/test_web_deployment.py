@@ -151,6 +151,35 @@ class TLSSynchronizationTests(unittest.TestCase):
     def sync(self,hostname='ttxli.cn'):
         return tls_sync.sync_tls(self.home,self.tls,hostname,archive=self.archive)
 
+    def test_busy_tls_validates_the_published_generation_without_the_native_lock(self):
+        self.sync()
+        with tls_sync.native_lock(self.home):
+            tls_sync.validate_cached_tls(self.tls, 'ttxli.cn')
+            with self.assertRaises(ValueError):
+                tls_sync.validate_cached_tls(self.tls, 'other.example.org')
+            (self.tls / 'current.key').unlink()
+            (self.tls / 'current.key').symlink_to(self.fixture / 'privkey.pem')
+            with self.assertRaises(ValueError):
+                tls_sync.validate_cached_tls(self.tls, 'ttxli.cn')
+
+    def test_tls_chain_hostname_and_dates_are_checked_in_one_bounded_openssl_call(self):
+        self.sync()
+        with patch.object(tls_sync.subprocess, 'run', wraps=subprocess.run) as run:
+            tls_sync.validate_cached_tls(self.tls, 'ttxli.cn')
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:2], ['openssl', 'verify'])
+        self.assertIn('-verify_hostname', args)
+        self.assertNotIn('-no_check_time', args)
+        self.assertLessEqual(run.call_args.kwargs['timeout'], 10)
+
+    def test_busy_tls_rejects_modified_generation_even_if_certificate_still_parses(self):
+        self.sync()
+        with (self.tls / 'current.cert').open('ab') as handle:
+            handle.write(b'\n')
+        with self.assertRaises(ValueError):
+            tls_sync.validate_cached_tls(self.tls, 'ttxli.cn')
+
     def test_private_umask_preserves_container_read_permissions(self):
         previous=os.umask(0o077)
         try:self.assertTrue(self.sync())
@@ -928,11 +957,365 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
             if not ready:
                 self.service.project_granted = False
         self.service.project_ready = Mock(side_effect=gate)
+        self.item_id = 'a' * 64
+        self.service.command = Mock()
+        self.track_starts(lambda *_: setattr(self, 'running', True))
         self.service.container = Mock(side_effect=lambda: {
-            'State': {'Running': self.running, 'Restarting': False},
+            'Id': self.item_id,
+            'State': {'Running': self.running, 'Restarting': False,
+                      'StartedAt': '2026-12-01T00:00:00Z', 'FinishedAt': '2026-12-01T00:01:00Z'},
             'Config': {'Env': ['CERTWEB_PROJECT_MODE=1']}})
 
     tick = StartupStabilityTests.tick
+
+    def managed_running_project(self):
+        self.running = True
+        self.item_id = 'a' * 64
+        self.began = '2026-12-01T00:00:00.123456789Z'
+        self.finished = '2026-12-01T00:02:00.123456789Z'
+        self.exit_code = 0
+        self.docker_health = 'healthy'
+        def inspect():
+            return {'Id': self.item_id, 'Config': {'Env': ['CERTWEB_PROJECT_MODE=1']},
+                    'State': {'StartedAt': self.began, 'FinishedAt': self.finished if not self.running else '',
+                              'Running': self.running, 'Restarting': False, 'ExitCode': self.exit_code,
+                              'Health': {'Status': self.docker_health}}}
+        self.service.container = Mock(side_effect=inspect)
+        self.service.stop_container = deployment.Deployment.stop_container.__get__(self.service)
+        self.tick(0); self.tick(60)
+        self.assertTrue(self.gates[-1])
+
+    def protect(self):
+        self.service.guard.valid.return_value = False
+        self.tick(70)
+        self.assertFalse(self.running)
+        self.assertFalse(self.gates[-1])
+
+    def test_protective_stop_recovers_same_project_only_after_continuous_stability(self):
+        self.managed_running_project()
+        self.protect()
+        self.service.bridge_ready.return_value = False
+        self.tick(120)
+        self.service.bridge_ready.return_value = True
+        self.tick(130); self.tick(189)
+        self.starts.assert_not_called()
+        self.tick(190); self.tick(200)
+        self.starts.assert_called_once_with('start', self.item_id)
+        self.service.compose.assert_not_called()
+        self.assertTrue(self.running)
+        self.assertTrue(self.gates[-1])
+        self.assertEqual(self.service_status(), 'healthy')
+
+    def service_status(self):
+        return json.loads((self.home / 'project-service.json').read_text())['status']
+
+    def test_recovery_does_not_override_a_new_start_stop_or_replacement(self):
+        self.managed_running_project()
+        self.protect()
+        self.began = '2026-12-01T00:02:01.000000002Z'
+        self.finished = '2026-12-01T00:02:02.000000003Z'
+        self.tick(130); self.tick(200)
+        self.item_id = 'b' * 64
+        self.tick(270)
+        self.starts.assert_not_called()
+        self.assertEqual(self.service_status(), 'manual')
+
+    def test_external_stop_during_firewall_fault_is_never_owned_by_supervisor(self):
+        self.managed_running_project()
+        self.running = False
+        self.service.guard.valid.return_value = False
+        self.tick(70); self.tick(130); self.tick(200)
+        self.starts.assert_not_called()
+        self.assertEqual(self.service_status(), 'manual')
+
+    def test_recovery_failure_is_bounded_and_manual_restart_clears_alarm(self):
+        self.managed_running_project()
+        self.protect()
+        self.assertEqual(self.service_status(), 'protected')
+        self.starts.side_effect = RuntimeError('not ready')
+        for when in range(80, 1000, 10):
+            self.tick(when)
+        self.assertEqual(self.starts.call_count, 3)
+        self.assertEqual(self.service_status(), 'failed')
+        self.running = True
+        self.docker_health = 'starting'
+        self.tick(1010); self.tick(1070)
+        self.assertNotEqual(self.service_status(), 'healthy')
+        self.docker_health = 'healthy'
+        self.tick(1080)
+        self.assertEqual(self.service_status(), 'healthy')
+
+    def test_abnormal_exit_reports_failure_without_claiming_a_protective_stop(self):
+        self.managed_running_project()
+        self.running = False
+        self.exit_code = 1
+        self.tick(70); self.tick(130)
+        self.starts.assert_not_called()
+        self.assertEqual(self.service_status(), 'failed')
+
+    def test_busy_tls_renews_only_an_existing_verified_lease(self):
+        self.managed_running_project()
+        self.sync.side_effect = tls_sync.TLSBusy()
+        with patch('web.deployment.validate_cached_tls') as cached:
+            self.tick(70)
+            cached.assert_called_once_with(self.home / 'tls', 'nas.example.com')
+            self.assertTrue(self.gates[-1])
+            self.assertEqual(self.service.health['tls'], 'warning')
+            self.service.bridge_ready.return_value = False
+            self.tick(80)
+            self.assertFalse(self.gates[-1])
+            self.service.bridge_ready.return_value = True
+            self.tick(150)
+            self.assertFalse(self.gates[-1])
+        self.starts.assert_not_called()
+
+    def test_busy_tls_rejects_invalid_cache(self):
+        self.managed_running_project()
+        self.sync.side_effect = tls_sync.TLSBusy()
+        with patch('web.deployment.validate_cached_tls', side_effect=ValueError('expired')):
+            self.tick(70)
+        self.assertFalse(self.gates[-1])
+        self.assertFalse(self.running)
+        self.starts.assert_not_called()
+
+    def test_busy_tls_will_not_authorize_a_restarted_container(self):
+        self.managed_running_project()
+        self.sync.side_effect = tls_sync.TLSBusy()
+        self.began = '2026-12-01T00:02:01.000000002Z'
+        self.tick(70)
+        self.assertFalse(self.gates[-1])
+
+    def test_recovery_is_cancelled_if_the_container_changes_before_start(self):
+        self.managed_running_project()
+        self.protect()
+        inspect = self.service.container.side_effect
+        original = inspect()
+        self.item_id = 'b' * 64
+        self.service.container.side_effect = [original, inspect(), inspect(), inspect()]
+        self.tick(130); self.tick(200)
+        self.starts.assert_not_called()
+        self.assertEqual(self.service_status(), 'manual')
+
+    def test_manual_stop_is_remembered_when_supervisor_enters_boot_window(self):
+        self.managed_running_project()
+        self.running = False
+        self.tick(70)
+        self.service.project_boot = ('boot-id', 1200)
+        self.tick(80); self.tick(150)
+        self.starts.assert_not_called()
+
+    def test_running_but_unhealthy_project_only_reports_after_grace(self):
+        self.managed_running_project()
+        self.docker_health = 'unhealthy'
+        self.tick(70); self.tick(189)
+        self.assertEqual(self.service_status(), 'healthy')
+        self.tick(190)
+        self.assertEqual(self.service_status(), 'failed')
+        self.starts.assert_not_called()
+
+    def test_recovery_that_exits_immediately_must_not_be_treated_as_manual(self):
+        self.managed_running_project()
+        self.protect()
+        def exited(*args):
+            self.began = '2026-12-01T00:05:00Z'
+            self.finished = '2026-12-01T00:05:01Z'
+        self.starts.side_effect = exited
+        self.tick(130); self.tick(140); self.tick(200)
+        self.assertEqual(self.service_status(), 'failed')
+        self.starts.assert_called_once()
+
+    def test_recovery_timeout_after_docker_start_cannot_reset_retry_budget(self):
+        self.managed_running_project()
+        self.protect()
+        def timeout(*args):
+            self.running = True
+            self.began = '2026-12-01T00:05:{:02d}Z'.format(self.starts.call_count)
+            raise subprocess.TimeoutExpired('docker start', 90)
+        self.starts.side_effect = timeout
+        for when in range(80, 500, 10):
+            self.tick(when)
+        self.assertEqual(self.starts.call_count, 3)
+        self.assertEqual(self.service_status(), 'failed')
+
+    def test_missing_previously_healthy_project_raises_alarm_without_creating_container(self):
+        self.managed_running_project()
+        self.service.container.side_effect = lambda: None
+        self.tick(70); self.tick(189)
+        self.assertEqual(self.service_status(), 'healthy')
+        self.tick(190)
+        self.assertEqual(self.service_status(), 'failed')
+        self.starts.assert_not_called()
+
+    def test_manual_stop_during_boot_stabilization_cancels_auto_start(self):
+        self.managed_running_project()
+        self.service.project_boot = ('boot-id', 1200)
+        self.running = False
+        self.tick(70); self.tick(130)
+        self.starts.assert_not_called()
+
+    def track_starts(self, effect):
+        self.starts = Mock(side_effect=effect)
+        def command(args, **kwargs):
+            if args[1] == 'stop':
+                self.running = False
+            else:
+                self.starts(*args[1:])
+        self.service.command.side_effect = command
+
+    def test_stop_timeout_after_confirmed_exit_keeps_protective_intent(self):
+        self.managed_running_project()
+        def timeout(*args, **kwargs):
+            self.running = False
+            raise subprocess.TimeoutExpired('docker stop', 30)
+        self.service.command.side_effect = timeout
+        with patch.object(self.service, 'emergency_stop', return_value=True):
+            self.protect()
+        self.assertEqual(self.service_status(), 'protected')
+        self.track_starts(lambda *_: setattr(self, 'running', True))
+        self.tick(129); self.starts.assert_not_called()
+        self.tick(130)
+        self.starts.assert_called_once_with('start', self.item_id)
+
+    def test_stop_timeout_on_changed_generation_cannot_claim_new_stop(self):
+        self.managed_running_project()
+        def timeout(*args, **kwargs):
+            self.running = False
+            self.began = '2026-12-01T00:01:58Z'
+            raise subprocess.TimeoutExpired('docker stop', 30)
+        self.service.command.side_effect = timeout
+        with patch.object(self.service, 'emergency_stop', return_value=True):
+            self.protect()
+        self.track_starts(lambda *_: setattr(self, 'running', True))
+        self.tick(130); self.tick(200)
+        self.starts.assert_not_called()
+        self.assertEqual(self.service_status(), 'manual')
+
+    def test_stop_timeout_with_inspect_outage_rechecks_generation_when_docker_returns(self):
+        self.managed_running_project()
+        inspect = self.service.container.side_effect
+        def timeout(*args, **kwargs):
+            self.running = False
+            self.service.container.side_effect = RuntimeError('Docker offline')
+            raise subprocess.TimeoutExpired('docker stop', 30)
+        self.service.command.side_effect = timeout
+        self.service.guard.valid.return_value = False
+        with patch.object(self.service, 'emergency_stop', return_value=True):
+            self.tick(70)
+        self.assertEqual(self.service_status(), 'failed')
+        self.service.container.side_effect = inspect
+        self.track_starts(lambda *_: setattr(self, 'running', True))
+        self.tick(80); self.tick(139)
+        self.starts.assert_not_called()
+        self.tick(140)
+        self.starts.assert_called_once_with('start', self.item_id)
+
+    def test_stop_timeout_with_unconfirmed_emergency_never_authorizes_later_manual_exit(self):
+        self.managed_running_project()
+        self.service.command.side_effect = subprocess.TimeoutExpired('docker stop', 30)
+        self.service.guard.valid.return_value = False
+        with patch.object(self.service, 'emergency_stop', return_value=False):
+            self.tick(70)
+        self.running = False
+        self.tick(80); self.tick(140)
+        self.starts.assert_not_called()
+
+    def test_boot_failure_alerts_and_exhausts_budget_without_becoming_manual(self):
+        self.managed_running_project()
+        self.running = self.service.started = False
+        self.service.project_ready(False)
+        self.service.project_boot = ('boot-id', 1800)
+        self.service.ready_since = None
+        self.track_starts(RuntimeError('start failed'))
+        self.tick(0); self.tick(60)
+        self.assertEqual(self.service_status(), 'protected')
+        for when in (70, 129, 130, 140, 200, 210, 280, 350, 1800, 1890):
+            self.tick(when)
+        self.assertEqual(self.starts.call_count, 3)
+        self.assertEqual(self.service_status(), 'failed')
+        self.assertEqual(self.service.project_record()['attempts'], 3)
+
+    def test_boot_with_unknown_identity_never_starts_by_name(self):
+        self.service.project_boot = ('boot-id', 1800)
+        self.item_id = ''
+        self.tick(0); self.tick(60)
+        self.starts.assert_not_called()
+        self.service.compose.assert_not_called()
+
+    def test_recovery_fails_closed_until_exact_id_is_verified(self):
+        self.managed_running_project()
+        self.protect()
+        def start(*args):
+            self.assertFalse(self.gates[-1])
+            self.running = True
+        self.track_starts(start)
+        self.tick(130)
+        self.service.command.assert_called_with(['/usr/local/bin/docker', 'start', self.item_id], timeout=90)
+        self.assertTrue(self.gates[-1])
+
+    def test_unhealthy_restarts_share_budget_until_verified_recovery(self):
+        self.managed_running_project()
+        self.docker_health = 'unhealthy'
+        def start(*args):
+            self.running = True
+            self.began = '2026-12-01T00:05:{:02d}Z'.format(self.starts.call_count)
+        self.track_starts(start)
+        for when in range(70, 740, 10):
+            if when in (70, 260, 450, 640):
+                self.service.guard.valid.return_value = False
+            self.tick(when)
+        self.assertEqual(self.starts.call_count, 3)
+        self.assertEqual(self.service_status(), 'failed')
+        self.assertEqual(self.service.project_record()['attempts'], 3)
+        self.running = True
+        self.docker_health = 'healthy'
+        self.tick(760); self.tick(820)
+        self.assertEqual(self.service.project_record()['attempts'], 0)
+
+    def test_start_race_pins_old_id_and_never_stops_or_adopts_replacement(self):
+        self.managed_running_project()
+        original_id = self.item_id
+        self.protect()
+        def replace(*args):
+            self.item_id = 'b' * 64
+            self.running = True
+        self.track_starts(replace)
+        self.tick(130)
+        self.assertTrue(self.running)
+        self.assertFalse(self.gates[-1])
+        self.starts.assert_called_once_with('start', original_id)
+        self.assertNotEqual(self.service.project_record()['instance'],
+                            self.service.project_instance(self.service.container()))
+        self.running = False
+        self.tick(140); self.tick(210)
+        self.assertEqual(self.starts.call_count, 1)
+        self.assertEqual(self.service_status(), 'manual')
+
+    def test_start_command_error_after_replacement_cannot_stop_new_container(self):
+        self.managed_running_project()
+        self.protect()
+        def replace(*args):
+            self.item_id = 'b' * 64
+            self.running = True
+            raise RuntimeError('old id no longer exists')
+        self.track_starts(replace)
+        self.tick(130)
+        self.assertTrue(self.running)
+        self.assertFalse(self.gates[-1])
+        self.assertEqual(self.starts.call_count, 1)
+
+    def test_granted_project_has_time_for_slow_valid_tls_without_extending_lease(self):
+        self.managed_running_project()
+        self.sync.side_effect = tls_sync.TLSBusy()
+        self.now = 60
+        grants = [self.now]
+        self.service.project_ready = Mock(side_effect=lambda ok: grants.append(self.now) if ok else None)
+        def validate(*args):
+            self.now += 17
+        with patch('web.deployment.validate_cached_tls', side_effect=validate):
+            self.tick(self.now + self.service.poll_interval())
+        self.assertEqual(len(grants), 2)
+        self.assertLess(grants[-1] - grants[0], 25)
+        self.assertTrue(self.service.project_granted)
 
     def run_supervisor(self, ticks, uptime=120):
         read_text = Path.read_text
@@ -969,10 +1352,10 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
             calls.append((self.now, args, self.gates[-1]))
             self.running = True
 
-        self.service.compose.side_effect = start
+        self.starts.side_effect = start
         self.run_supervisor((0, 59, 60, 70))
         self.run_supervisor((90, 150, 160))
-        self.assertEqual(calls, [(60, ('start', 'certweb'), True)])
+        self.assertEqual(calls, [(60, ('start', self.item_id), False)])
 
     def test_recent_nas_boot_retries_failed_project_start_after_new_stability_window(self):
         calls = []
@@ -988,26 +1371,26 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
                 raise RuntimeError('Docker was not ready')
             self.running = True
 
-        self.service.compose.side_effect = start
+        self.starts.side_effect = start
         self.service.stop_container.side_effect = stop_project
         self.run_supervisor((0, 60, 70, 129, 130, 140))
-        self.assertEqual(calls, [(60, ('start', 'certweb'), True), (130, ('start', 'certweb'), True)])
+        self.assertEqual(calls, [(60, ('start', self.item_id), False), (130, ('start', self.item_id), False)])
 
     def test_manual_supervisor_restart_during_day_leaves_project_stopped(self):
         self.run_supervisor((0, 60, 70), uptime=7200)
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
 
     def test_recent_nas_boot_does_not_start_a_project_without_the_readiness_gate(self):
         self.service.container.side_effect = lambda: {'State': {'Running': False, 'Restarting': False},
                                                        'Config': {'Env': []}}
         self.run_supervisor((0, 60, 70))
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
 
     def test_stopped_or_missing_project_waits_without_creating_container(self):
         self.service.container.return_value = None
         self.service.container.side_effect = None
         self.tick(0);self.tick(60);self.tick(120)
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
         self.assertTrue(self.gates[-1])
         self.assertEqual(self.service.phase, 'project')
 
@@ -1019,7 +1402,7 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
         self.assertTrue(self.gates[-1])
         self.running = False
         self.tick(70);self.tick(130)
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
         self.service.start_bridge.assert_called()
         self.assertFalse(self.running)
 
@@ -1070,7 +1453,7 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
         self.tick(160)
         self.assertTrue(self.gates[-1])
         self.service.stop_container.assert_not_called()
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
 
     def test_project_firewall_repair_failure_keeps_protective_stop(self):
         self.running = True
@@ -1114,7 +1497,7 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
         self.assertFalse(self.gates[-1])
         self.tick(130)
         self.assertTrue(self.gates[-1])
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
 
     def test_shutdown_during_checks_cannot_grant_or_refresh_https(self):
         for granted in (False, True):
@@ -1129,7 +1512,7 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
                 self.tick(60)
                 self.assertFalse(self.gates[-1])
                 self.assertFalse(self.service.project_granted)
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
 
     def test_old_project_image_without_start_gate_is_stopped(self):
         self.service.container.side_effect = None
@@ -1142,7 +1525,7 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
                 self.service.container.return_value = {'State': {'Running': True}, 'Config': {'Env': environment}}
                 self.tick(0)
                 self.service.stop_container.assert_called_once()
-        self.service.compose.assert_not_called()
+        self.starts.assert_not_called()
 
     def test_project_commands_use_saved_identity_and_file(self):
         self.service.command = Mock(return_value='ok')

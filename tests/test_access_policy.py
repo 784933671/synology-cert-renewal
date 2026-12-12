@@ -92,7 +92,7 @@ class AccessPolicyTests(unittest.TestCase):
         self.path.symlink_to(saved)
         with self.assertRaises(OSError): self.read()
         self.path.unlink()
-        self.path.hardlink_to(saved)
+        os.link(saved, self.path)
         with self.assertRaises(ValueError): self.read()
         self.path.unlink()
         saved.rename(self.path)

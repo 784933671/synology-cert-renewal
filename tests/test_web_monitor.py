@@ -56,6 +56,96 @@ class MonitorTests(unittest.TestCase):
     def codes(self, snapshot):
         return {item['code'] for item in snapshot['alerts']}
 
+    def project_status(self, status):
+        monitor.write_json(self.web / 'project-service.json', {'version': 1, 'status': status,
+                           'instance': 'a' * 64, 'attempts': 0}, self.uid)
+
+    def test_service_outage_is_deduplicated_across_restarts_until_healthy(self):
+        self.project_status('protected')
+        result = self.advance(60)
+        self.assertEqual(self.codes(result), {'service_unavailable'})
+        self.source.deliver.assert_called_once()
+        self.assertFalse(self.source.deliver.call_args.kwargs['recovered'])
+        self.service = self.make_monitor()
+        self.project_status('failed')
+        self.advance(60)
+        self.source.deliver.assert_called_once()
+        self.project_status('healthy')
+        self.assertFalse(self.codes(self.advance(60)))
+        self.advance(60)
+        self.assertEqual(self.source.deliver.call_count, 2)
+        self.assertTrue(self.source.deliver.call_args.kwargs['recovered'])
+        self.assertNotIn('service_unavailable', json.loads(self.service.path.read_text())['incidents'])
+
+    def test_manual_stop_does_not_send_an_outage_or_a_false_recovery(self):
+        self.project_status('manual')
+        self.advance(60)
+        self.source.deliver.assert_not_called()
+        self.project_status('failed')
+        self.advance(60)
+        self.project_status('manual')
+        self.advance(60)
+        self.project_status('healthy')
+        self.advance(60)
+        self.source.deliver.assert_called_once()
+
+    def test_service_email_obeys_settings_and_retries_even_if_certificate_is_unreadable(self):
+        self.project_status('failed')
+        self.source.data.update(certificate_ok=False, delivery_enabled=False)
+        self.advance(60)
+        self.source.data.update(delivery_enabled=True)
+        self.settings(enabled=False)
+        self.advance(60)
+        self.source.deliver.assert_not_called()
+        self.settings(enabled=True)
+        self.source.deliver.side_effect = OSError('unavailable')
+        self.assertIsNotNone(self.advance(60)['delivery']['last_error'])
+        self.source.deliver.side_effect = None
+        self.advance(1)
+        self.source.deliver.assert_called_once()
+        self.advance(3600)
+        self.assertEqual(self.source.deliver.call_count, 2)
+
+    def test_missing_status_does_not_clear_a_delivered_service_alert(self):
+        self.project_status('protected')
+        self.advance(60)
+        (self.web / 'project-service.json').unlink()
+        self.advance(60)
+        self.project_status('failed')
+        self.advance(60)
+        self.source.deliver.assert_called_once()
+
+    def test_new_outage_supersedes_failed_recovery_and_gets_a_new_notification(self):
+        self.project_status('failed')
+        self.advance(60)
+        first = self.source.deliver.call_args.args[1]['id']
+        self.project_status('healthy')
+        self.source.deliver.side_effect = OSError('mail offline')
+        self.advance(60)
+        self.service = self.make_monitor()
+        self.source.deliver.side_effect = None
+        self.project_status('protected')
+        result = self.advance(60)
+        self.assertEqual([call.kwargs['recovered'] for call in self.source.deliver.call_args_list],
+                         [False, True, False])
+        self.assertNotEqual(first, self.source.deliver.call_args.args[1]['id'])
+        self.assertEqual(result['alerts'][0]['since'], monitor.utc(self.now))
+        self.advance(60)
+        self.assertEqual(self.source.deliver.call_count, 3)
+        self.project_status('healthy')
+        self.advance(60)
+        self.assertEqual(self.source.deliver.call_count, 4)
+        self.assertTrue(self.source.deliver.call_args.kwargs['recovered'])
+
+    def test_corrupt_service_journal_cannot_suppress_expiry_or_reset_unknown_state(self):
+        self.project_status('failed')
+        path = self.web / 'service-mail.json'
+        monitor.write_json(path, {'unknown': 1}, self.uid)
+        self.source.data['expires_at'] = self.now + 3600
+        self.assertEqual(self.codes(self.advance(60)), {'certificate_expiry'})
+        self.source.deliver.assert_called_once()
+        self.assertEqual(monitor.read_json(path, uid=self.uid), {'unknown': 1})
+
     def native_source_with_broken_completion(self):
         source = object.__new__(monitor.NativeSource)
         source.home, source.uid = self.native, self.uid

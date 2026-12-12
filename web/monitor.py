@@ -23,9 +23,13 @@ DEFAULT_SETTINGS = {'version': 1, 'enabled': True, 'missed_runs': 2,
                     'grace_minutes': 15, 'expiry_hours': 24}
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 CODES = {'task_missed', 'certificate_expiry', 'source_unavailable', 'clock_anomaly'}
+SERVICE_CODE = 'service_unavailable'
+PROJECT_RETRIES = 3
 LABELS = {'task_missed': '证书检查任务漏跑', 'certificate_expiry': '证书临近到期',
+          SERVICE_CODE: '证书管理服务中断',
           'source_unavailable': '监测数据暂不可用', 'clock_anomaly': '系统时间需要核对'}
 MESSAGES = {'task_missed': '原任务已超过允许的连续未完成次数，请检查群晖任务计划及执行记录。',
+            SERVICE_CODE: '管理服务已保护性停机、异常退出或未能恢复。请在群晖检查项目、访问策略和 HTTPS 健康状态。原证书任务独立运行。',
             'certificate_expiry': '当前证书已进入到期预警范围，请检查续期及部署结果。',
             'source_unavailable': '无法完整读取原任务或证书状态，已有告警保留，暂不判定恢复。',
             'clock_anomaly': '检测到时间跳变或未来的执行记录，已暂停漏跑判断，请核对 NAS 时间。'}
@@ -141,6 +145,19 @@ def lock_busy(path, uid=0):
 
 def load_settings(native_home, uid=0):
     return validate_settings(read_json(Path(native_home) / 'state/monitor-config.json', DEFAULT_SETTINGS, uid))
+
+
+def project_service(home, uid):
+    value = read_json(home / 'project-service.json', None, uid)
+    if value is None:
+        return {}
+    if (not isinstance(value, dict) or set(value) != {'version', 'status', 'instance', 'attempts'}
+            or type(value['version']) is not int or value['version'] != 1
+            or value['status'] not in ('protected', 'manual', 'healthy', 'failed')
+            or not isinstance(value['instance'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['instance'])
+            or type(value['attempts']) is not int or not 0 <= value['attempts'] <= PROJECT_RETRIES):
+        raise ValueError('项目服务记录无效')
+    return value
 
 
 def email_valid(value):
@@ -271,7 +288,12 @@ class Monitor:
         for number in (value['anchor'], value['running_since']):
             if number is not None and (type(number) not in (int, float) or not math.isfinite(number) or number < 0):
                 raise ValueError('监测时间无效')
-        for code, event in value['incidents'].items():
+        self.validate_events(value['incidents'], now)
+        return value
+
+    @staticmethod
+    def validate_events(incidents, now):
+        for code, event in incidents.items():
             if (not isinstance(event, dict) or set(event) != {'code', 'id', 'since', 'active', 'notified', 'attempts', 'next_attempt', 'notification_status'}
                     or event['code'] != code or not isinstance(event['id'], str) or not re.fullmatch(r'[0-9a-f]{32}', event['id'])
                     or type(event['active']) is not bool or type(event['notified']) is not bool
@@ -284,7 +306,27 @@ class Monitor:
             if not (event['active'] and event['notified']):
                 # 校时或重启后，旧墙上时间不能把待发邮件推迟到退避上限之外。
                 event['next_attempt'] = min(event['next_attempt'], now + retry_delay(event['attempts']))
-        return value
+
+    def service_events(self, now):
+        status = project_service(self.web_home, self.uid).get('status')
+        if not status:
+            return {}
+        path = self.web_home / 'service-mail.json'
+        events = read_json(path, {}, self.uid)
+        if not isinstance(events, dict) or set(events) - {SERVICE_CODE}:
+            raise ValueError('管理服务告警无效')
+        self.validate_events(events, now)
+        had_event = bool(events)
+        if status == 'manual':
+            events.clear()
+        else:
+            # 已观察到健康后再中断，旧恢复邮件即使尚未送达也已过时。
+            if status != 'healthy' and events and not events[SERVICE_CODE]['active']:
+                events.clear()
+            self.incident({'incidents': events}, SERVICE_CODE, status != 'healthy', now)
+        if had_event or events:
+            write_json(path, events, self.uid)
+        return events
 
     def incident(self, state, code, active, now):
         event = state['incidents'].get(code)
@@ -379,14 +421,22 @@ class Monitor:
         last_error = None
         # 先持久化事件；异常/重启不会丢失待发状态，发送结果提交后才清除。
         write_json(self.path, state, self.uid)
-        for code, event in list(state['incidents'].items()):
+        # 管理服务事件单独存储，让旧版监测仍能读取原证书事件，且可独立回滚。
+        service_events = {}
+        if settings['enabled']:
+            try:
+                service_events = self.service_events(now)
+            except (OSError, ValueError):
+                last_error = '管理服务告警状态暂不可用'
+        incidents = dict(state['incidents'], **service_events)
+        for code, event in incidents.items():
             if code in ('source_unavailable', 'clock_anomaly'):
                 event['notification_status'] = 'unknown'
                 continue
             if not delivery_enabled or self.stopping:
                 event['notification_status'] = 'disabled'
                 continue
-            ready = (data['certificate_ok'] if code == 'certificate_expiry'
+            ready = (True if code == SERVICE_CODE else data['certificate_ok'] if code == 'certificate_expiry'
                      else complete and missed_decision is not None)
             if not ready or clock_bad:
                 continue
@@ -406,17 +456,24 @@ class Monitor:
                 if event['active']:
                     event.update(notified=True, attempts=0, notification_status='sent')
                 else:
-                    del state['incidents'][code]
-            write_json(self.path, state, self.uid)
+                    events = service_events if code == SERVICE_CODE else state['incidents']
+                    del events[code]
+            if code != SERVICE_CODE:
+                write_json(self.path, state, self.uid)
+        if SERVICE_CODE in incidents:
+            try:
+                write_json(self.web_home / 'service-mail.json', service_events, self.uid)
+            except (OSError, ValueError):
+                last_error = '管理服务告警状态暂不可用'
         write_json(self.path, state, self.uid)
         alerts = []
-        for code, event in state['incidents'].items():
+        for code, event in incidents.items():
             if event['active']:
                 alerts.append({'code': code, 'label': '证书已经到期' if code == 'certificate_expiry' and expired else LABELS[code],
                                'since': utc(event['since']), 'message': '当前证书已经到期，请立即检查续期及部署结果。'
                                if code == 'certificate_expiry' and expired else MESSAGES[code],
                                'notification_status': event['notification_status']})
-        if last_error is None and any(event['notification_status'] == 'failed' for event in state['incidents'].values()):
+        if last_error is None and any(event['notification_status'] == 'failed' for event in incidents.values()):
             last_error = '监测邮件发送失败，已保留并安排重试'
         status = ('disabled' if not settings['enabled'] else 'error' if expired and not clock_bad
                   else 'unknown' if not complete or clock_bad or supported is False else 'warning' if alerts else 'ok')

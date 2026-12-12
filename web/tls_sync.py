@@ -20,20 +20,16 @@ class TLSBusy(Exception):
 def validate_material(directory, hostname):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(directory / 'fullchain.pem'), str(directory / 'privkey.pem'))
-    for option, value in [('-checkend', '0'), ('-checkhost', hostname)]:
-        result = subprocess.run(['openssl', 'x509', '-in', str(directory / 'fullchain.pem'), '-noout', option, value],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        if result.returncode:
-            raise ValueError('TLS certificate invalid for management host')
+    # verify 同时检查有效期、用途、主机名和信任链，避免三个串行超时消耗租约。
     chain = str(directory / 'fullchain.pem')
     result = subprocess.run(['openssl', 'verify', '-purpose', 'sslserver', '-verify_hostname', hostname,
                              '-untrusted', chain, chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     if result.returncode:
-        raise ValueError('TLS certificate chain is not trusted')
+        raise ValueError('TLS certificate verification failed')
 
 
 def read_regular(path, limit):
-    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise ValueError('invalid TLS source')
@@ -41,6 +37,23 @@ def read_regular(path, limit):
         if len(data) > limit:
             raise ValueError('TLS source too large')
         return data
+
+
+def validate_cached_tls(tls_home, hostname):
+    """续期锁忙时只读核对已发布的副本，不访问 DSM 正在写入的证书。"""
+    current = os.readlink(str(tls_home / 'current'))
+    if (not re.fullmatch(r'versions/[a-f0-9]{64}', current)
+            or os.readlink(str(tls_home / 'current.cert')) != 'current/fullchain.pem'
+            or os.readlink(str(tls_home / 'current.key')) != 'current/privkey.pem'):
+        raise ValueError('unexpected cached TLS links')
+    target = tls_home / current
+    if (tls_home / 'versions').is_symlink() or target.is_symlink():
+        raise ValueError('unexpected cached TLS directory')
+    cert = read_regular(target / 'fullchain.pem', 262144)
+    key = read_regular(target / 'privkey.pem', 32768)
+    if hashlib.sha256(cert + key).hexdigest() != target.name:
+        raise ValueError('TLS cached material mismatch')
+    validate_material(target, hostname)
 
 
 @contextlib.contextmanager
