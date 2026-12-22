@@ -363,6 +363,9 @@ class UpgradeTests(unittest.TestCase):
         self.runner.failed_build = True
         with self.assertRaises(UpgradeError) as error:
             self.upgrade.run()
+        builds = [args for args in self.runner.calls if args[1:2] == ['build']]
+        self.assertEqual(len(builds), 1)
+        self.assertIn('--force-rm', builds[0][2:-1])
         self.assertNotIn('secret-error', str(error.exception))
         self.assertTrue(self.runner.running)
         self.assertFalse(self.upgrade.journal.exists())

@@ -521,7 +521,8 @@ class Upgrade:
             work.mkdir(mode=0o700)
             copy_payload(self.source, work / 'new-code')
             tag = 'synology-cert-web:upgrade-' + identifier
-            self.command([DOCKER, 'build', '--tag', tag, str(work / 'new-code')], timeout=1200)
+            # DSM 传统构建器在 RUN 失败时也要删除本次构建的中间容器。
+            self.command([DOCKER, 'build', '--force-rm', '--tag', tag, str(work / 'new-code')], timeout=1200)
             image = self.command([DOCKER, 'image', 'inspect', tag, '--format', '{{.Id}}']).strip()
             if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
                 raise UpgradeError('新镜像构建结果无法确认')
