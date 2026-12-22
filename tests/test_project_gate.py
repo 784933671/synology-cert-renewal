@@ -2,11 +2,12 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from web import container_entry
+from web import container_entry, deployment
 
 
 class ProjectReadyTests(unittest.TestCase):
@@ -35,6 +36,31 @@ class ProjectReadyTests(unittest.TestCase):
         self.assertTrue(container_entry.project_ready(self.path, self.now))
         with patch('web.container_entry.time.time', return_value=self.now):
             self.assertTrue(container_entry.project_ready(self.path))
+
+    def test_close_ack_is_specific_to_revocation_inode_and_requires_closed_port(self):
+        bridge = self.path.parent / 'bridge'
+        bridge.mkdir()
+        self.path = bridge / 'project-ready.json'
+        self.write({'version': 1, 'ready': False, 'expires_at': self.now})
+        service = object.__new__(deployment.Deployment)
+        service.home, service.stopping = bridge.parent, False
+        with socket.socket() as listener, patch.object(container_entry, 'LEASE', self.path):
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            service.config = {'bind': '127.0.0.1', 'port': listener.getsockname()[1]}
+            checks = []
+            def during_wait(seconds):
+                if seconds != 1:
+                    return
+                checks.append(service.wait_https_closed())
+                listener.close()
+                checks.append(service.wait_https_closed())
+                self.path.rename(bridge / 'old-lease')
+                self.write({'version': 1, 'ready': False, 'expires_at': self.now})
+                checks.append(service.wait_https_closed())
+            with patch('web.container_entry.time.sleep', side_effect=during_wait):
+                container_entry.wait_closed()
+            self.assertEqual(checks, [False, True, False])
 
     def test_missing_malformed_or_oversized_grant_keeps_listener_closed(self):
         for text in ('', '{broken', 'null', '[]', 'x' * 1025):

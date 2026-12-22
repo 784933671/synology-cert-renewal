@@ -64,6 +64,11 @@ class MonitorTests(unittest.TestCase):
         self.project_status('protected')
         result = self.advance(60)
         self.assertEqual(self.codes(result), {'service_unavailable'})
+        self.source.deliver.assert_not_called()
+        self.service = self.make_monitor()
+        self.advance(179)
+        self.source.deliver.assert_not_called()
+        self.advance(1)
         self.source.deliver.assert_called_once()
         self.assertFalse(self.source.deliver.call_args.kwargs['recovered'])
         self.service = self.make_monitor()
@@ -88,6 +93,47 @@ class MonitorTests(unittest.TestCase):
         self.project_status('healthy')
         self.advance(60)
         self.source.deliver.assert_called_once()
+
+    def test_short_protection_neither_sends_mail_nor_delays_expiry(self):
+        self.source.data['expires_at'] = self.now + 3600
+        self.project_status('protected')
+        self.advance(0)
+        self.assertEqual(self.source.deliver.call_args.args[1]['code'], 'certificate_expiry')
+        self.project_status('healthy')
+        self.assertEqual(self.codes(self.advance(179)), {'certificate_expiry'})
+        self.advance(300)
+        self.source.deliver.assert_called_once()
+
+    def test_confirmed_failure_bypasses_grace_and_untrusted_reason_is_ignored(self):
+        self.project_status('protected')
+        self.advance(0)
+        self.source.deliver.assert_not_called()
+        self.project_status('failed')
+        monitor.write_json(self.web / 'project-cause.json',
+                           {'instance': 'a' * 64, 'cause': 'untrusted text'}, self.uid)
+        self.advance(1)
+        self.source.deliver.assert_called_once()
+        self.assertNotIn('untrusted text', str(self.source.deliver.call_args))
+
+    def test_persistent_pause_reports_only_matching_fixed_cause_and_retries(self):
+        self.project_status('protected')
+        monitor.write_json(self.web / 'project-cause.json',
+                           {'instance': 'b' * 64, 'cause': 'oom'}, self.uid)
+        self.assertNotIn('内存不足', self.advance(0)['alerts'][0]['message'])
+        monitor.write_json(self.web / 'project-cause.json',
+                           {'instance': 'a' * 64, 'cause': 'entry_order_unknown'}, self.uid)
+        self.advance(0)
+        self.source.deliver.side_effect = OSError('offline')
+        self.advance(180)
+        self.assertIn('防火墙入口', self.source.deliver.call_args.args[1]['message'])
+        self.source.deliver.side_effect = None
+        self.advance(59)
+        self.source.deliver.assert_called_once()
+        self.advance(1)
+        self.project_status('healthy')
+        self.advance(60)
+        self.assertEqual([c.kwargs['recovered'] for c in self.source.deliver.call_args_list],
+                         [False, False, True])
 
     def test_service_email_obeys_settings_and_retries_even_if_certificate_is_unreadable(self):
         self.project_status('failed')
@@ -126,10 +172,12 @@ class MonitorTests(unittest.TestCase):
         self.source.deliver.side_effect = None
         self.project_status('protected')
         result = self.advance(60)
+        self.assertEqual(self.source.deliver.call_count, 2)
+        self.assertEqual(result['alerts'][0]['since'], monitor.utc(self.now))
+        self.advance(180)
         self.assertEqual([call.kwargs['recovered'] for call in self.source.deliver.call_args_list],
                          [False, True, False])
         self.assertNotEqual(first, self.source.deliver.call_args.args[1]['id'])
-        self.assertEqual(result['alerts'][0]['since'], monitor.utc(self.now))
         self.advance(60)
         self.assertEqual(self.source.deliver.call_count, 3)
         self.project_status('healthy')
@@ -574,6 +622,9 @@ class FileAndMailTests(unittest.TestCase):
             self.assertNotIn(b'\r\n', body)
             self.assertIn('证书检查任务漏跑'.encode(), body)
             self.assertEqual(spawn.call_args.args[0][-1], 'recipient@example.com')
+            source.deliver('recipient@example.com', dict(event, code=monitor.SERVICE_CODE,
+                           message=monitor.SERVICE_CAUSES['entry_order_unknown']))
+            self.assertIn('DSM 防火墙入口'.encode(), process.communicate.call_args.args[0])
             process.communicate.side_effect = subprocess.TimeoutExpired('ssmtp', 25)
             process.poll.return_value = None
             with self.assertRaises(subprocess.TimeoutExpired):

@@ -128,6 +128,18 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json(), {"ok": True})
         self.assertEqual(self.bridge.calls, [])
 
+    async def test_revoked_project_lease_denies_even_existing_client_before_worker_exits(self):
+        with patch.dict(os.environ, CERTWEB_PROJECT_MODE='1'), \
+                patch('web.backend.app.project_ready', return_value=True) as ready:
+            self.assertEqual((await self.client.get('/healthz')).status_code, 200)
+            ready.return_value = False
+            for path in ('/', '/healthz', '/api/session'):
+                self.assertEqual((await self.client.get(path)).status_code, 503)
+            self.assertEqual((await self.login()).status_code, 503)
+            ready.side_effect = [True, False]
+            self.assertEqual((await self.login()).status_code, 503)
+            self.assertEqual(self.bridge.calls, [])
+
     async def test_login_cookie_and_first_password_gate(self):
         response = await self.login()
         self.assertEqual(response.status_code, 200)

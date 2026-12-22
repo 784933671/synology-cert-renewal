@@ -1426,6 +1426,130 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
         }
         return False
 
+    def unknown_entry(self):
+        self.missing_project_jump()
+        self.service.guard.last_diagnostic.update(reason='entry_order_unknown', hook='unknown')
+        return False
+
+    def begin_reload(self, acknowledged=True):
+        self.managed_running_project()
+        self.service.guard.valid.side_effect = self.unknown_entry
+        self.service.wait_https_closed = Mock(return_value=acknowledged)
+        self.tick(70)
+
+    def test_reload_keeps_same_container_closed_until_stable_and_fresh_probe(self):
+        self.begin_reload()
+        self.assertTrue(self.running)
+        self.assertFalse(self.gates[-1])
+        self.service.guard.install.assert_not_called()
+        self.assertEqual(self.service_status(), 'protected')
+        self.assertEqual(json.loads((self.home / 'project-cause.json').read_text())['cause'],
+                         'entry_order_unknown')
+        self.tick(80)
+        self.assertTrue(self.running)
+        self.service.guard.valid.side_effect = None
+        self.tick(90); self.tick(149)
+        self.assertFalse(self.gates[-1])
+        with patch('web.deployment.time.time', return_value=1797919200):
+            self.tick(150)
+        self.assertTrue(self.gates[-1])
+        self.assertEqual(self.service_status(), 'protected')
+        self.assertNotEqual(json.loads((self.home / 'runtime-health.json').read_text())
+                            ['components'][0]['status'], 'ok')
+        inspect = self.service.container.side_effect
+        probe = {'Start': '2026-12-22T05:59:59Z', 'ExitCode': 0}
+        def inspected():
+            item = inspect()
+            item['State']['Health']['Log'] = [probe]
+            return item
+        self.service.container.side_effect = inspected
+        with patch('web.deployment.time.time', return_value=1797919230):
+            self.tick(160)
+            self.assertEqual(self.service_status(), 'protected')
+            probe.update(Start='2026-12-22T06:00:01.012345678Z', ExitCode=1)
+            self.tick(170)
+            self.assertEqual(self.service_status(), 'protected')
+            probe.update(ExitCode=0)
+            self.tick(180)
+        self.assertEqual(self.service_status(), 'healthy')
+        self.service.command.assert_not_called()
+
+    def test_reload_without_ack_stops_container(self):
+        self.begin_reload(False)
+        self.assertFalse(self.running)
+        self.assertFalse(self.gates[-1])
+        self.service.guard.install.assert_called_once()
+
+    def test_reload_does_not_wait_indefinitely_for_unknown_entry(self):
+        self.begin_reload()
+        self.assertTrue(self.running)
+        self.tick(100)
+        self.assertFalse(self.running)
+        self.assertFalse(self.gates[-1])
+
+    def test_manual_stop_during_pause_does_not_restart_project(self):
+        self.begin_reload()
+        self.running = False
+        self.service.guard.valid.side_effect = None
+        self.tick(80); self.tick(140)
+        self.assertEqual(self.service_status(), 'manual')
+        self.service.command.assert_not_called()
+
+    def test_reload_rechecks_firewall_before_grant(self):
+        self.begin_reload()
+        self.service.guard.valid.side_effect = iter([True, True, False])
+        self.tick(80); self.tick(140)
+        self.assertFalse(self.gates[-1])
+        self.assertFalse(self.running)
+
+    def test_pause_requires_fresh_tls_after_renewal_without_new_startup_check(self):
+        self.begin_reload()
+        self.service.guard.valid.side_effect = None
+        self.service.startup_done = True
+        generation = (self.item_id, self.began)
+        self.service.startup_requested_generation = self.service.startup_container_generation = generation
+        self.sync.side_effect = tls_sync.TLSBusy()
+        with patch('web.deployment.validate_cached_tls') as cached, \
+                patch('web.deployment.subprocess.Popen') as spawn:
+            self.tick(80); self.tick(140)
+            self.assertFalse(self.gates[-1])
+            cached.assert_not_called()
+            self.sync.side_effect = None
+            self.tick(150); self.tick(209)
+            self.assertFalse(self.gates[-1])
+            self.tick(210)
+            self.assertTrue(self.gates[-1])
+            self.service.start_startup_check()
+            self.assertEqual(self.service.startup_requested_generation, generation)
+            spawn.assert_not_called()
+        self.service.command.assert_not_called()
+
+    def test_replacement_during_final_firewall_check_cannot_use_previous_authorization(self):
+        self.begin_reload()
+        def valid():
+            if self.now == 140 and self.service.phase == 'policy' and self.service.observed_container:
+                self.item_id = 'c' * 64
+            return True
+        self.service.guard.valid.side_effect = valid
+        self.tick(80); self.tick(140)
+        self.assertFalse(self.gates[-1])
+        self.service.command.assert_not_called()
+
+    def test_pause_repair_after_reload_never_exposes_port_or_restarts_container(self):
+        self.begin_reload()
+        self.service.guard.valid.side_effect = self.missing_project_jump
+        def repair():
+            self.assertFalse(self.gates[-1])
+            self.service.guard.valid.side_effect = None
+            return True
+        self.service.guard.repair_live = Mock(side_effect=repair)
+        self.tick(80); self.tick(139)
+        self.assertFalse(self.gates[-1])
+        self.tick(140)
+        self.assertTrue(self.gates[-1])
+        self.service.guard.repair_live.assert_called_once()
+        self.service.command.assert_not_called()
+
     def test_project_firewall_repair_keeps_new_container_running_and_restarts_stability_window(self):
         self.tick(0)
         self.tick(60)

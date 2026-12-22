@@ -24,6 +24,24 @@ DEFAULT_SETTINGS = {'version': 1, 'enabled': True, 'missed_runs': 2,
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 CODES = {'task_missed', 'certificate_expiry', 'source_unavailable', 'clock_anomaly'}
 SERVICE_CODE = 'service_unavailable'
+SERVICE_GRACE = 180
+SERVICE_CAUSES = {
+    'entry_order_unknown': 'DSM 防火墙入口重载、顺序异常或不完整，管理 HTTPS 已进入保护流程。',
+    'policy': '访问策略或防火墙校验失败。',
+    'jump_missing': '管理端口的防火墙保护跳转缺失。',
+    'jump_reordered': '管理端口的防火墙保护跳转顺序异常。',
+    'reference_mismatch': '防火墙专用保护链引用异常。',
+    'chain_mismatch': '防火墙专用保护链规则异常。',
+    'query_failed': '无法读取防火墙规则。',
+    'tls': 'HTTPS 证书材料检查失败。',
+    'bridge': '群晖桥接服务异常。',
+    'docker': 'Docker 状态检查失败。',
+    'oom': '容器因内存不足退出。',
+    'exit': '容器异常退出。',
+    'start': '管理容器启动或自动恢复尚未成功。',
+    'health': '管理项目未能按时通过 HTTPS 健康检查。',
+    'project-config': '管理项目缺少启动就绪配置。',
+}
 PROJECT_RETRIES = 3
 LABELS = {'task_missed': '证书检查任务漏跑', 'certificate_expiry': '证书临近到期',
           SERVICE_CODE: '证书管理服务中断',
@@ -248,7 +266,7 @@ class NativeSource:
         message['Message-ID'] = '<cert-monitor-{}-{}@localhost>'.format(event['id'], 'recovered' if recovered else 'alert')
         message.set_content(('此前告警已恢复。\n' if recovered else '发现需要处理的监测异常。\n')
                             + '\n事件：' + LABELS[event['code']] + '\n首次发现：' + utc(event['since'])
-                            + '\n' + ('' if recovered else MESSAGES[event['code']] + '\n')
+                            + '\n' + ('' if recovered else event.get('message', MESSAGES[event['code']]) + '\n')
                             + '\n请登录证书管理页查看当前状态。本邮件不代表已申请或替换证书。\n', cte='8bit')
         process = None
         try:
@@ -308,9 +326,19 @@ class Monitor:
                 event['next_attempt'] = min(event['next_attempt'], now + retry_delay(event['attempts']))
 
     def service_events(self, now):
-        status = project_service(self.web_home, self.uid).get('status')
+        project = project_service(self.web_home, self.uid)
+        status = project.get('status')
         if not status:
-            return {}
+            return {}, None, MESSAGES[SERVICE_CODE]
+        message = MESSAGES[SERVICE_CODE]
+        try:
+            detail = read_json(self.web_home / 'project-cause.json', {}, self.uid)
+            if isinstance(detail, dict) and detail.get('instance') == project['instance']:
+                reason = SERVICE_CAUSES.get(detail.get('cause'))
+                if reason:
+                    message = reason + ' 请查看运行健康中的最近服务事件。原证书任务独立运行。'
+        except (OSError, ValueError, TypeError):
+            pass
         path = self.web_home / 'service-mail.json'
         events = read_json(path, {}, self.uid)
         if not isinstance(events, dict) or set(events) - {SERVICE_CODE}:
@@ -326,7 +354,7 @@ class Monitor:
             self.incident({'incidents': events}, SERVICE_CODE, status != 'healthy', now)
         if had_event or events:
             write_json(path, events, self.uid)
-        return events
+        return events, status, message
 
     def incident(self, state, code, active, now):
         event = state['incidents'].get(code)
@@ -423,9 +451,10 @@ class Monitor:
         write_json(self.path, state, self.uid)
         # 管理服务事件单独存储，让旧版监测仍能读取原证书事件，且可独立回滚。
         service_events = {}
+        service_status, service_message = None, MESSAGES[SERVICE_CODE]
         if settings['enabled']:
             try:
-                service_events = self.service_events(now)
+                service_events, service_status, service_message = self.service_events(now)
             except (OSError, ValueError):
                 last_error = '管理服务告警状态暂不可用'
         incidents = dict(state['incidents'], **service_events)
@@ -443,10 +472,16 @@ class Monitor:
             if event['active'] and event['notified']:
                 event['notification_status'] = 'sent'
                 continue
+            # 只延迟可自动恢复的首次通知，保留独立事件时间与原有邮件退避。
+            if (code == SERVICE_CODE and service_status == 'protected' and event['active']
+                    and not event['attempts'] and 0 <= now - event['since'] < SERVICE_GRACE):
+                event['notification_status'] = 'pending'
+                continue
             if event['next_attempt'] > now:
                 continue
             try:
-                self.source.deliver(data['recipient'], event, recovered=not event['active'])
+                outgoing = dict(event, message=service_message) if code == SERVICE_CODE else event
+                self.source.deliver(data['recipient'], outgoing, recovered=not event['active'])
             except Exception:
                 event['attempts'] = min(100, event['attempts'] + 1)
                 event['next_attempt'] = now + retry_delay(event['attempts'])
@@ -471,7 +506,8 @@ class Monitor:
             if event['active']:
                 alerts.append({'code': code, 'label': '证书已经到期' if code == 'certificate_expiry' and expired else LABELS[code],
                                'since': utc(event['since']), 'message': '当前证书已经到期，请立即检查续期及部署结果。'
-                               if code == 'certificate_expiry' and expired else MESSAGES[code],
+                               if code == 'certificate_expiry' and expired else
+                               service_message if code == SERVICE_CODE else MESSAGES[code],
                                'notification_status': event['notification_status']})
         if last_error is None and any(event['notification_status'] == 'failed' for event in incidents.values()):
             last_error = '监测邮件发送失败，已保留并安排重试'

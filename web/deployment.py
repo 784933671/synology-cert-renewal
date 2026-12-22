@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -37,6 +38,7 @@ DEFAULT_CONFIG = Path('/usr/local/share/synology-cert-web/deployment.json')
 START_STABLE_SECONDS = 60
 PROJECT_BOOT_SECONDS = 30 * 60
 PROJECT_HEALTH_GRACE = 120
+FIREWALL_PAUSE_SECONDS = 30
 STARTUP_CHECK_RETRY_SECONDS = 60
 SCHEDULE_SYNC_SECONDS = 60
 SCHEDULE_SYNC_TIMEOUT = 120
@@ -134,6 +136,8 @@ class Deployment:
         self.compose_project = 'synology-cert-web'
         self.project_granted = False
         self.granted_instance = None
+        self.clear_pause()
+        self.policy_fault = None
         self.start_target = None
         self.pending_stop = None
         self.unhealthy_since = None
@@ -184,6 +188,7 @@ class Deployment:
         if not ready:
             self.project_granted = False
             self.granted_instance = None
+            self.resume_after = None
         path = self.home / 'bridge/project-ready.json'
         descriptor, temporary = tempfile.mkstemp(prefix='.project-ready-', dir=str(path.parent))
         try:
@@ -263,6 +268,7 @@ class Deployment:
         return item
 
     def stop_container(self):
+        self.clear_pause()
         target = current = None
         try:
             self.project_ready(False)
@@ -340,8 +346,15 @@ class Deployment:
             self.project_boot = None
             return {}
 
-    def save_project_status(self, status, instance, attempts=0):
+    def save_project_status(self, status, instance, attempts=0, cause=None, *, preserve_cause=False):
         record = {'version': 1, 'status': status, 'instance': instance, 'attempts': attempts}
+        # 原项目记录用于决定能否自动启动，诊断信息独立保存，不改变升级回滚契约。
+        if status in ('failed', 'protected') and not preserve_cause:
+            try:
+                health_monitor.write_json(self.home / 'project-cause.json',
+                    {'instance': instance, 'cause': cause or self.policy_fault or self.phase}, os.geteuid())
+            except (OSError, ValueError):
+                pass
         try:
             health_monitor.write_json(self.home / 'project-service.json', record, os.geteuid())
             return True
@@ -394,7 +407,8 @@ class Deployment:
         self.project_boot = None
         state = item['State']
         abnormal = state.get('OOMKilled') is True or state.get('ExitCode') not in (None, 0, 143)
-        self.save_project_status('failed' if abnormal else 'manual', instance)
+        self.save_project_status('failed' if abnormal else 'manual', instance,
+                                 cause='oom' if state.get('OOMKilled') is True else 'exit')
         return None
 
     def recover_project(self, record):
@@ -415,7 +429,8 @@ class Deployment:
             self.ready_since = None
             return False
         status = 'failed' if attempt == health_monitor.PROJECT_RETRIES else 'protected'
-        if not boot and not self.save_project_status(status, record['instance'], attempt):
+        if not boot and not self.save_project_status(status, record['instance'], attempt,
+                                                    preserve_cause=status == 'protected'):
             self.project_ready(False)
             self.ready_since = None
             return False
@@ -443,6 +458,20 @@ class Deployment:
         self.report('running', '原项目已启动，等待 HTTPS 健康检查。')
         return True
 
+    def clear_pause(self):
+        self.paused_instance = self.pause_since = self.resume_after = None
+
+    def fresh_https_probe(self, health):
+        # Docker 的 healthy 可跨过短暂停服保留，须确认重新授权后有新的成功探测。
+        if self.resume_after is None:
+            return False
+        try:
+            probe = health['Log'][-1]
+            return (probe['ExitCode'] == 0
+                    and self.resume_after <= health_monitor.timestamp(probe['Start']) <= time.time())
+        except (KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
+            return False
+
     def check_project_health(self):
         item = self.observed_container
         instance = self.project_instance(item)
@@ -454,17 +483,23 @@ class Deployment:
                 return
             instance = previous['instance']
         health = (item or {}).get('State', {}).get('Health') or {}
-        if self.project_granted and isinstance(health, dict) and health.get('Status') == 'healthy':
+        if (self.project_granted and isinstance(health, dict) and health.get('Status') == 'healthy'
+                and (not self.paused_instance or self.fresh_https_probe(health))):
+            if self.paused_instance:
+                self.report('repaired', '原容器的管理 HTTPS 已通过新的健康检查，服务已恢复。')
+            self.clear_pause()
             self.unhealthy_since = None
             status = 'healthy'
         else:
             if self.unhealthy_since is None:
                 self.unhealthy_since = self.clock()
-            if self.clock() - self.unhealthy_since < PROJECT_HEALTH_GRACE:
+            grace = health_monitor.SERVICE_GRACE if self.paused_instance else PROJECT_HEALTH_GRACE
+            if self.clock() - self.unhealthy_since < grace:
                 return
             status = 'failed'
         if previous.get('instance') != instance or previous.get('status') != status:
-            self.save_project_status(status, instance, 0 if status == 'healthy' else previous.get('attempts', 0))
+            self.save_project_status(status, instance, 0 if status == 'healthy' else previous.get('attempts', 0),
+                                     cause='entry_order_unknown' if self.paused_instance else 'health')
 
     def emergency_stop(self):
         item = self.last_container or {}
@@ -515,7 +550,7 @@ class Deployment:
                     return
                 if items and (items[0].get('status'), items[0].get('stage'), items[0].get('message')) == (status, self.phase, message):
                     return
-                category = ('recovery' if self.phase == 'policy' and status == 'repaired'
+                category = ('recovery' if self.phase in ('policy', 'running') and status == 'repaired'
                             else 'fault' if status == 'blocked' or (self.phase in ('docker', 'bridge', 'policy') and status in ('waiting', 'stopping'))
                             else 'recovery' if status == 'running' and items and any(item.get('category') == 'fault' for item in items[:5])
                             else 'info')
@@ -703,6 +738,8 @@ class Deployment:
         running = state.get('Running') if type(state.get('Running')) is bool else None
         raw_health = state.get('Health', {}).get('Status') if isinstance(state.get('Health', {}), dict) else None
         health = raw_health if raw_health in ('healthy', 'unhealthy', 'starting') else 'unknown'
+        if self.paused_instance:
+            health = 'starting' if self.project_granted else 'unhealthy'
         restart_count = item.get('RestartCount') if isinstance(item, dict) else None
         restart_count = restart_count if type(restart_count) is int and restart_count >= 0 else None
         started_at, uptime = None, None
@@ -792,6 +829,11 @@ class Deployment:
         state = (item or {}).get('State', {})
         return state.get('Running') is True and not state.get('Restarting') and self.project_uses_readiness_gate(item)
 
+    def same_running_project(self, item, instance):
+        return (instance is not None and self.project_instance(item) == instance
+                and item['State'].get('Running') is True and not item['State'].get('Restarting')
+                and self.project_uses_readiness_gate(item))
+
     def record_firewall_failure(self, event):
         if event is None:
             return
@@ -815,6 +857,60 @@ class Deployment:
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             pass
 
+    def wait_https_closed(self):
+        """只接受本次撤销文件上的确认。旧镜像没有确认机制，超时后仍停容器。"""
+        path = self.home / 'bridge/project-ready.json'
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'r') as handle:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o022 or json.loads(handle.read(1025))['ready'] is not False):
+                return False
+            for _ in range(25):
+                if self.stopping:
+                    return False
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # 独立核实宿主端口可重新绑定，不调用 listen，也不依赖防火墙下的连接结果。
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            probe.bind((self.config['bind'], self.config['port']))
+                            return os.path.samestat(info, path.lstat())
+                    except OSError:
+                        return False
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                time.sleep(0.1)
+        return False
+
+    def pause_https(self, failure):
+        instance = self.paused_instance or self.granted_instance
+        if not self.project or not self.started or not instance:
+            return False
+        now = self.clock()
+        if self.pause_since is not None and not 0 <= now - self.pause_since < FIREWALL_PAUSE_SECONDS:
+            return False
+        self.project_ready(False)
+        self.ready_since = None
+        if not self.wait_https_closed():
+            return False
+        item = self.container()
+        if not self.same_running_project(item, instance):
+            return False
+        if not self.paused_instance:
+            record = self.project_record()
+            if (record.get('status') != 'healthy' or record.get('instance') != instance
+                    or not self.save_project_status('protected', instance, cause='entry_order_unknown')):
+                return False
+            self.paused_instance = instance
+            self.pause_since = now
+            self.unhealthy_since = now
+            self.record_firewall_failure(failure)
+        self.observed_container = item
+        return self.report('blocked', '已暂停管理 HTTPS，容器保持运行，等待防火墙入口恢复'
+                           + self.firewall_detail(failure) + '。')
+
     def apply_access_policy(self):
         self.phase = 'policy'
         self.guard.last_diagnostic = None
@@ -826,6 +922,10 @@ class Deployment:
         self.guard.access_mode = policy['mode']
         if not self.guard.valid():
             failure = self.take_firewall_failure()
+            self.policy_fault = failure['diagnostic']['reason'] if failure else 'policy'
+            if self.policy_fault == 'entry_order_unknown' and self.pause_https(failure):
+                # 入口未知时既不写防火墙，也不签发就绪租约。
+                return None
             repaired, repair_failure = False, None
             attempted = False
             if failure and failure['diagnostic']['reason'] not in ('entry_order_unknown', 'query_failed'):
@@ -857,11 +957,11 @@ class Deployment:
                     self.record_firewall_failure(repair_failure)
                 self.guard.install()
         write_applied(self.access_path, policy)
+        self.policy_fault = None
         self.last_policy = identity
         return policy
 
     def bridge_ready(self):
-        import socket
         try:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(3)
@@ -876,8 +976,12 @@ class Deployment:
             return
         self.health = {}
         self.observed_container = None
+        self.policy_fault = None
         try:
             policy = self.apply_access_policy()
+            if policy is None:
+                self.health['access'] = 'error'
+                return
             self.health['access'] = 'ok'
             self.phase = 'tls'
             tls_ready = True
@@ -900,6 +1004,10 @@ class Deployment:
             item = self.container()
             self.observed_container = item
             running = bool(item and item.get('State', {}).get('Running') and not item['State'].get('Restarting'))
+            if self.paused_instance and (not running or self.project_instance(item) != self.paused_instance):
+                self.clear_pause()
+                self.project_ready(False)
+                self.ready_since = None
             recovery = self.observe_project(item, running) if self.project else None
             if running:
                 self.started = True
@@ -949,6 +1057,17 @@ class Deployment:
                         self.project_ready(False)
                         self.report('stabilizing', '项目启动条件已就绪，等待连续稳定 60 秒后开放管理服务。')
                         return
+                    if self.paused_instance:
+                        self.phase = 'policy'
+                        if read_policy(self.access_path) != policy or not self.guard.valid():
+                            raise RuntimeError('重新开放前访问策略校验失败')
+                        self.phase = 'docker'
+                        current_item = self.container()
+                        if not self.same_running_project(current_item, self.paused_instance):
+                            self.project_ready(False)
+                            self.ready_since = None
+                            return
+                        self.observed_container = current_item
                     if not self.report('starting', '环境已连续稳定 60 秒，正在开放项目 HTTPS 服务。'):
                         self.project_ready(False)
                         return
@@ -966,10 +1085,15 @@ class Deployment:
                     return
                 if running:
                     self.finish_project_boot()
+                if self.paused_instance and not self.project_granted:
+                    self.resume_after = time.time()
                 self.project_ready(True)
                 self.project_granted = True
                 self.granted_instance = self.project_instance(self.observed_container) if running else None
                 self.phase = 'running' if running else 'project'
+                if self.paused_instance:
+                    self.report('starting', '管理 HTTPS 已重新授权，等待新的健康检查。')
+                    return
                 self.report('running' if running else 'waiting', '管理服务由 Container Manager 项目托管。' if running
                             else '宿主条件已就绪，等待在 Container Manager 项目中启动容器。')
                 return
@@ -999,6 +1123,8 @@ class Deployment:
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, GuardError, subprocess.TimeoutExpired):
             self.ready_since = None
             firewall_failure = self.take_firewall_failure() if self.phase == 'policy' else None
+            if firewall_failure:
+                self.policy_fault = firewall_failure['diagnostic']['reason']
             key = {'policy': 'access', 'tls': 'tls', 'bridge': 'bridge'}.get(self.phase)
             if key:
                 self.health[key] = 'error'

@@ -1,4 +1,6 @@
 """监督就绪后运行 HTTPS，证书副本切换时重启单 worker。"""
+from contextlib import contextmanager
+import fcntl
 import json
 import math
 import os
@@ -11,26 +13,48 @@ import sys
 import time
 
 
-def project_ready(path=None, now=None):
-    path = Path('/bridge/project-ready.json') if path is None else Path(path)
+LEASE = Path('/bridge/project-ready.json')
+
+
+@contextmanager
+def read_lease(path):
+    descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, 'r') as handle:
-            info = os.fstat(handle.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-                    or info.st_mode & 0o022 or info.st_size > 1024):
-                return False
-            value = json.loads(handle.read(1025))
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or info.st_size > 1024):
+            raise ValueError('无效租约文件')
+        value = json.loads(os.read(descriptor, 1025).decode('utf-8'))
         if (not isinstance(value, dict) or set(value) != {'version', 'ready', 'expires_at'}
                 or type(value['version']) is not int or value['version'] != 1
-                or value['ready'] is not True
-                or type(value['expires_at']) not in (int, float)):
-            return False
-        current = time.time() if now is None else now
-        expiry = value['expires_at']
-        return math.isfinite(current) and math.isfinite(expiry) and current <= expiry <= current + 30
-    except (OSError, ValueError, TypeError, OverflowError):
+                or type(value['ready']) is not bool or type(value['expires_at']) not in (int, float)
+                or not math.isfinite(value['expires_at'])):
+            raise ValueError('无效租约内容')
+        yield descriptor, value
+    finally:
+        os.close(descriptor)
+
+
+def project_ready(path=None, now=None):
+    try:
+        with read_lease(LEASE if path is None else path) as (_, value):
+            current = time.time() if now is None else now
+            return value['ready'] and math.isfinite(current) and current <= value['expires_at'] <= current + 30
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return False
+
+
+def wait_closed():
+    # 仅在 worker 已退出后持有撤销文件的共享锁。宿主每次原子换文件，旧确认无法复用。
+    try:
+        with read_lease(LEASE) as (descriptor, value):
+            if not value['ready']:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                time.sleep(1)
+                return
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    time.sleep(1)
 
 
 def material():
@@ -70,7 +94,7 @@ def main():
                 if waiting != 'project':
                     print('等待宿主监督就绪，HTTPS 服务保持关闭。', file=sys.stderr, flush=True)
                     waiting = 'project'
-                time.sleep(1)
+                wait_closed()
                 continue
             try:
                 candidate = material()

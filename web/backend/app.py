@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import json
+import os
 import re
 import secrets
 from contextlib import asynccontextmanager, suppress
@@ -16,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
+from ..container_entry import project_ready
 from . import validation
 from .auth import ABSOLUTE_SECONDS, AuthStore, valid_password
 from .bridge import BridgeClient, BridgeError
@@ -116,6 +118,10 @@ class SecurityBoundary:
                 await error_response(503, "unavailable", "管理服务暂不可用，请稍后重试")(scope, receive, secure_send)
 
     async def handle(self, scope, receive, send):
+        # 撤销租约到 worker 退出之间，已有连接也不能继续受理新请求。
+        project = os.getenv('CERTWEB_PROJECT_MODE') == '1'
+        if project and not project_ready():
+            raise ApiError(503, "unavailable", "管理服务暂不可用，请稍后重试")
         headers = scope.get("headers", [])
         hosts = [value.decode("latin1").lower() for key, value in headers if key.lower() == b"host"]
         if len(hosts) != 1 or hosts[0] not in self.config.allowed_hosts:
@@ -183,6 +189,8 @@ class SecurityBoundary:
                     return b"".join(chunks)
 
         body = await asyncio.wait_for(read_body(), self.config.body_timeout)
+        if project and not project_ready():
+            raise ApiError(503, "unavailable", "管理服务暂不可用，请稍后重试")
         supplied = False
 
         async def replay():
