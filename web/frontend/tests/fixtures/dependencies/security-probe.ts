@@ -56,17 +56,19 @@ async function checkGlob() {
 
 function checkMinimatch() {
   const { Minimatch } = require(entry)
-  // 仅 8 段输入：旧版生成 256 项，新版必须遵守 64 项上限。
-  const matcher = new Minimatch(Array(8).fill('**/../a/b').join('/'), {
+  const expand = (segments: number) => new Minimatch(Array(segments).fill('**/../a/b').join('/'), {
     optimizationLevel: 2,
     braceExpandMax: 64,
   })
-  process.stdout.write(JSON.stringify({ parts: matcher.set.length }) + '\n')
-  assert.ok(matcher.set.length <= 64, '模式预处理超过配置的展开上限')
+  // 6 段恰好展开为 64 项，新版对超限展开抛出 RangeError。
+  const matcher = expand(6)
+  assert.throws(() => expand(7), RangeError)
+  assert.throws(() => expand(8), RangeError)
   const ordinary = new Minimatch('**/../a/b/**/../c/d', { optimizationLevel: 2 })
   assert.equal(ordinary.match('../a/b/../c/d'), true)
   assert.equal(ordinary.match('x/a/b/y/c/d'), true)
   assert.equal(ordinary.match('x/a/b/y/c/e'), false)
+  process.stdout.write(JSON.stringify({ parts: matcher.set.length }) + '\n')
 }
 
 try {

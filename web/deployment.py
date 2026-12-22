@@ -459,7 +459,7 @@ class Deployment:
         return True
 
     def clear_pause(self):
-        self.paused_instance = self.pause_since = self.resume_after = None
+        self.paused_instance = self.entry_unknown_since = self.resume_after = None
 
     def fresh_https_probe(self, health):
         # Docker 的 healthy 可跨过短暂停服保留，须确认重新授权后有新的成功探测。
@@ -889,7 +889,9 @@ class Deployment:
         if not self.project or not self.started or not instance:
             return False
         now = self.clock()
-        if self.pause_since is not None and not 0 <= now - self.pause_since < FIREWALL_PAUSE_SECONDS:
+        if self.entry_unknown_since is None:
+            self.entry_unknown_since = now
+        elif not 0 <= now - self.entry_unknown_since < FIREWALL_PAUSE_SECONDS:
             return False
         self.project_ready(False)
         self.ready_since = None
@@ -904,7 +906,6 @@ class Deployment:
                     or not self.save_project_status('protected', instance, cause='entry_order_unknown')):
                 return False
             self.paused_instance = instance
-            self.pause_since = now
             self.unhealthy_since = now
             self.record_firewall_failure(failure)
         self.observed_container = item
@@ -957,6 +958,8 @@ class Deployment:
                     self.record_firewall_failure(repair_failure)
                 self.guard.install()
         write_applied(self.access_path, policy)
+        # 入口已确认。只重置连续异常计时，保留暂停实例和整段中断的告警计时。
+        self.entry_unknown_since = None
         self.policy_fault = None
         self.last_policy = identity
         return policy

@@ -1487,6 +1487,49 @@ class ContainerProjectLifecycleTests(unittest.TestCase):
         self.assertFalse(self.running)
         self.assertFalse(self.gates[-1])
 
+    def test_second_short_reload_restarts_stability_without_stopping_project(self):
+        self.begin_reload()
+        self.service.guard.valid.side_effect = None
+        self.tick(80)
+        self.service.guard.valid.side_effect = self.unknown_entry
+        self.tick(110)
+        self.assertTrue(self.running)
+        self.assertFalse(self.gates[-1])
+        self.service.guard.valid.side_effect = None
+        self.tick(120); self.tick(179)
+        self.assertFalse(self.gates[-1])
+        self.tick(180)
+        self.assertTrue(self.gates[-1])
+        self.assertEqual(self.service_status(), 'protected')
+        self.service.command.assert_not_called()
+
+    def test_second_reload_after_repair_stops_only_after_thirty_continuous_seconds(self):
+        self.begin_reload()
+        self.service.guard.valid.side_effect = self.missing_project_jump
+        self.service.guard.repair_live = Mock(return_value=True)
+        self.tick(80)
+        self.service.guard.valid.side_effect = self.unknown_entry
+        self.tick(110); self.tick(139)
+        self.assertTrue(self.running)
+        self.assertFalse(self.gates[-1])
+        self.tick(140)
+        self.assertFalse(self.running)
+        self.assertFalse(self.gates[-1])
+
+    def test_repeated_short_reloads_do_not_postpone_service_failure(self):
+        self.begin_reload()
+        for when in (80, 130, 180, 230):
+            self.service.guard.valid.side_effect = None
+            self.tick(when)
+            self.service.guard.valid.side_effect = self.unknown_entry
+            self.tick(when + 10)
+        self.tick(249)
+        self.assertEqual(self.service_status(), 'protected')
+        self.tick(250)
+        self.assertEqual(self.service_status(), 'failed')
+        self.assertTrue(self.running)
+        self.assertFalse(self.gates[-1])
+
     def test_manual_stop_during_pause_does_not_restart_project(self):
         self.begin_reload()
         self.running = False
