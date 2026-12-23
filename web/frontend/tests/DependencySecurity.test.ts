@@ -36,6 +36,6 @@ describe('开发依赖安全回归（真实消费者解析路径）', () => {
     ['glob', globRequire.resolve('minimatch')],
     ['editorconfig', editorconfigRequire.resolve('minimatch')],
   ])('%s 的 minimatch 限制预处理放大且保留正常匹配', async (_, entry) => {
-    expect(await runProbe('minimatch', entry)).toEqual({ parts: 64 })
+    expect(await runProbe('minimatch', entry)).toEqual({ parts: 64, rejected: true })
   })
 })

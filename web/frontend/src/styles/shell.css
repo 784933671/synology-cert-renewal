@@ -71,3 +71,13 @@
   .cert-security-card .ant-card-head-wrapper { align-items: flex-start; flex-direction: column; gap: 12px; padding: 12px 0; }
   .cert-security-card .ant-card-extra { margin-inline-start: 0; }
 }
+
+.cert-password-field { position: relative; }
+.cert-password-field .cert-forgot { position: absolute; top: -5px; right: 0; padding-inline: 0; }
+.cert-login-card .cert-login-heading p { color: #66758c; }
+.cert-login-form #reset-code { font-size: 19px; letter-spacing: 5px; font-weight: 600; line-height: 1.3; }
+.cert-reset-countdown { display: flex; align-items: center; gap: 6px; color: #52647f; }
+.cert-reset-countdown strong { font-variant-numeric: tabular-nums; }
+.cert-reset-secondary { align-items: center; flex-wrap: wrap; gap: 8px; }
+.cert-reset-secondary .ant-btn-link { padding-inline: 0; }
+.cert-reset-secondary .ant-btn-link:only-child { margin-inline: auto; }

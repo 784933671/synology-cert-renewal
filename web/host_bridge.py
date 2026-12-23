@@ -1072,6 +1072,7 @@ class Bridge:
                        'monitor.get': self.monitor_get, 'monitor.update': self.monitor_update,
                        'runs.list': self.runs_list, 'runs.get': self.runs_get}
             mail_methods = {'auth.code.send': self.login_mail.send,
+                            'auth.reset.send': self.login_mail.send_reset,
                             'auth.stepup.send': self.login_mail.send_stepup,
                             'auth.security.send': self.login_mail.send_security}
             if method in mail_methods:

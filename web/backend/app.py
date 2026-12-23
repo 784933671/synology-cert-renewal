@@ -13,6 +13,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
@@ -23,10 +24,12 @@ from .auth import ABSOLUTE_SECONDS, AuthStore, valid_password
 from .bridge import BridgeClient, BridgeError
 from .config import Config
 from .mfa import CHALLENGE_SECONDS, EmailDelivery, MfaError
+from .recovery import GRANT_SECONDS
 from .security import StepupDelivery, security_alert_worker
 
 COOKIE = "__Host-certweb_session"
 CHALLENGE_COOKIE = "__Host-certweb_challenge"
+RESET_COOKIE = "__Host-certweb_reset"
 BODY_LIMIT = 128 * 1024
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
@@ -232,9 +235,11 @@ def create_app(config=None, store=None, bridge=None):
 
     @app.exception_handler(MfaError)
     async def mfa_error(_request, error):
-        response = error_response(error.status, error.code, error.message)
+        response = error_response(error.status, error.code, error.message, error.retry_after)
         if error.code == "challenge_expired":
             clear_challenge_cookie(response)
+        elif error.code == "reset_expired":
+            clear_reset_cookie(response)
         return response
 
     @app.exception_handler(HTTPException)
@@ -387,6 +392,75 @@ def create_app(config=None, store=None, bridge=None):
         await run_in_threadpool(store.cancel_challenge, request.cookies.get(CHALLENGE_COOKIE, ""), request.client.host)
         response = JSONResponse({"ok": True})
         clear_challenge_cookie(response)
+        return response
+
+    def clear_reset_cookie(response):
+        response.delete_cookie(RESET_COOKIE, secure=True, httponly=True, samesite="strict", path="/")
+
+    async def deliver_reset(delivery):
+        accepted = False
+        try:
+            if delivery.policy_version:
+                result = await asyncio.wait_for(bridge.call("auth.reset.send", {
+                    "code": delivery.code, "policy_version": delivery.policy_version,
+                }), min(config.bridge_timeout, max(0.01, config.request_timeout - 1), 50))
+                accepted = isinstance(result, dict) and result.get("accepted") is True
+        except Exception:
+            accepted = False
+        finally:
+            await run_in_threadpool(store.finish_reset_delivery, delivery, accepted)
+
+    @app.post("/api/login/reset/start")
+    @app.post("/api/login/reset/resend")
+    async def reset_send(request: Request):
+        data = await json_body(request)
+        initial = request.url.path.endswith("/start")
+        username = data.get("username")
+        if initial:
+            if set(data) != {"username"} or not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,64}", username):
+                raise ApiError(400, "invalid_request", "管理员账号格式不正确")
+        elif data:
+            raise ApiError(400, "invalid_request", "重新发送不接受额外参数")
+        delivery, meta = await run_in_threadpool(store.request_reset, request.client.host,
+                                                 username=username, token=request.cookies.get(RESET_COOKIE, ""))
+        # 先返回统一响应，再由执行器投递，避免通过邮件耗时或投递结果判断账号。
+        response = JSONResponse(meta, status_code=202, background=BackgroundTask(deliver_reset, delivery))
+        if initial:
+            response.set_cookie(RESET_COOKIE, delivery.token, max_age=CHALLENGE_SECONDS, secure=True,
+                                httponly=True, samesite="strict", path="/")
+        return response
+
+    @app.post("/api/login/reset/verify")
+    async def reset_verify(request: Request):
+        data = await json_body(request)
+        if set(data) != {"code"}:
+            raise ApiError(400, "invalid_request", "请输入邮箱验证码")
+        grant = await run_in_threadpool(store.verify_reset, request.cookies.get(RESET_COOKIE, ""),
+                                        request.client.host, data["code"])
+        response = JSONResponse({"expires_in": GRANT_SECONDS})
+        response.set_cookie(RESET_COOKIE, grant, max_age=GRANT_SECONDS, secure=True, httponly=True, samesite="strict", path="/")
+        return response
+
+    @app.post("/api/login/reset/complete")
+    async def reset_complete(request: Request):
+        data = await json_body(request)
+        if set(data) != {"new_password"}:
+            raise ApiError(400, "invalid_request", "请输入新密码")
+        await password_work(store.complete_reset, request.cookies.get(RESET_COOKIE, ""), request.client.host,
+                            data["new_password"], request.headers.get("user-agent", ""))
+        response = JSONResponse({"ok": True})
+        clear_reset_cookie(response)
+        clear_challenge_cookie(response)
+        response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="strict", path="/")
+        return response
+
+    @app.post("/api/login/reset/cancel")
+    async def reset_cancel(request: Request):
+        if await json_body(request):
+            raise ApiError(400, "invalid_request", "取消找回密码不接受额外参数")
+        await run_in_threadpool(store.cancel_reset, request.cookies.get(RESET_COOKIE, ""), request.client.host)
+        response = JSONResponse({"ok": True})
+        clear_reset_cookie(response)
         return response
 
     @app.get("/api/session")

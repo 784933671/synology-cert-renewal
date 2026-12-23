@@ -59,6 +59,18 @@ Challenge = {
 
 主机原工具目录的 `web/login-email.json` 为 root 私有0600文件，所在目录0700，结构为 `{recipient:"admin@example.com",policy_version:"随机32位小写十六进制"}`。后端通过私有终端执行 `python -m web.backend enable-email-login --username admin --email admin@example.com --policy-version <同一版本>` 配置；两处邮箱和版本必须一致，更换绑定时生成新版本。网页只展示脱敏地址，不提供绑定更换或停用接口；首次验证码通过后确认绑定已验证。紧急停用仅通过私有终端 `disable-email-login --username admin`，撤销会话并记录审计。主机策略和认证数据库不提交仓库，部署操作示例见 [README](README.md#绑定登录邮箱)。
 
+## 邮箱找回密码
+
+以下 POST 接口在登录前使用，同样校验 HTTPS、来源网络、Host、Origin 和 JSON，使用常规接口防护额度。仅接受列出的字段，不接受自定义收件人。独立 Cookie `__Host-certweb_reset` 使用 Secure、HttpOnly、SameSite=Strict、Path=/，无 Domain。接口不返回会话、邮箱、验证码或授权令牌。
+
+- `/api/login/reset/start` 接收 `{username}`，202 返回 `{expires_in:300,resend_after:60}` 并设置 600 秒挑战 Cookie。未找到账号、未验证过登录邮箱、邮箱登录未启用以及邮件投递失败时对外响应相同。后端在响应后仅向符合条件的账号发信。
+- `/api/login/reset/resend` 接收 `{}`，202 返回剩余有效秒数和重发间隔。当前挑战旧码立即失效，重发不清空错误次数、不延长挑战。仅接受主机确认投递的当前轮次。
+- `/api/login/reset/verify` 接收 `{code}`，验证 6 位 ASCII 数字。成功返回 `{expires_in:120}`，立即消费原挑战并将 Cookie 换成独立的一次性授权。累计输错 5 次删除挑战。
+- `/api/login/reset/complete` 接收 `{new_password}`，成功返回 `{ok:true}`。新密码为 12～128 个字符，不能带控制字符或与原密码相同。事务内重新核对授权、更新密码、撤销旧会话和验证请求、记录审计并按现有规则排入安全提醒。保留邮箱验证要求，不签发会话。响应丢失时不自动重放。
+- `/api/login/reset/cancel` 接收 `{}`，返回 `{ok:true}`，撤销当前来源的挑战或授权并清理找回 Cookie。
+
+挑战和授权均绑定来源 IP、密码摘要快照、认证版本和已验证的邮箱策略。失效返回 410 `reset_expired`。发信额度与邮箱登录采用相同上限、独立计数，未知账号和失败请求也占用额度。找回发信限流返回 429 和实际等待秒数。原密码登录、敏感操作验证和终端 `reset-password` 仍按各自规则工作。
+
 ## 状态结构
 
 ### 操作验证、会话与安全提醒
@@ -182,7 +194,9 @@ PUT 只接收 revision,certificate_id,email,renew_before_days,probes,schedule,no
 
 位置由 `CERTWEB_BRIDGE_SOCKET` 配置。每个连接一条 UTF-8 JSON + 换行，请求最大64KiB，响应上限2MiB，超时60秒。请求 `{"method":"settings.get","params":{}}`。响应 `{"ok":true,"data":...}` 或 `{"ok":false,"error":{"code":"...","message":"..."}}`。
 
-固定方法：status、settings.get、settings.update（params直接为PUT对象）、security.update（params为`{access_mode,revision}`）、run、renew、check、failures.list、failures.get（params:{id}）、auth.code.send（params为`{code,policy_version}`）、auth.stepup.send、auth.security.send（两者参数见下文）、health、monitor.get、monitor.update（params为对应PUT对象）、runs.list（params为`{offset?,limit?}`）、runs.get（params为`{id}`）。除明确列出参数的方法外只接受空对象。`security.update` 仅写入访问策略，不修改证书配置、任务计划或立即执行任意防火墙命令。`renew` 提交上述一次性请求，不接收客户端强制参数。不得接收任意命令、任意路径或shell字符串。
+固定方法：status、settings.get、settings.update（params直接为PUT对象）、security.update（params为`{access_mode,revision}`）、run、renew、check、failures.list、failures.get（params:{id}）、auth.code.send 和 auth.reset.send（params为`{code,policy_version}`）、auth.stepup.send、auth.security.send（两者参数见下文）、health、monitor.get、monitor.update（params为对应PUT对象）、runs.list（params为`{offset?,limit?}`）、runs.get（params为`{id}`）。除明确列出参数的方法外只接受空对象。`security.update` 仅写入访问策略，不修改证书配置、任务计划或立即执行任意防火墙命令。`renew` 提交上述一次性请求，不接收客户端强制参数。不得接收任意命令、任意路径或shell字符串。
+
+`auth.reset.send` 仅用于重置密码。主机读取相同的私有登录邮箱策略并核对版本，采用独立的邮件模板、文件锁和发送记录，不获取证书任务锁。
 
 `auth.code.send` 仅在密码验证通过或有效挑战重发时由后端调用。主机严格核验六位ASCII数字、策略版本和固定参数集合，收件人只能从root私有策略读取，主题和正文使用固定模板；复用DSM通知邮件配置，成功仅返回 `{accepted:true}`，不回显验证码、邮箱或邮件配置。策略不一致或邮件失败只返回固定错误。主机邮件配置读取超时10秒、SMTP发送超时25秒，输出和错误输出丢弃并回收超时进程；后端将发信等待限制在最多50秒并为请求总超时留出余量，不把登录邮件写入证书续期的待发通知状态。
 

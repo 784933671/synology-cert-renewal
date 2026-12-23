@@ -53,6 +53,23 @@ class LoginMailTests(unittest.TestCase):
             result = self.sender.send(dict({'code': '024681', 'policy_version': self.version}, **override))
         return result, launch
 
+    def test_reset_mail_uses_fixed_verified_policy_and_independent_quota(self):
+        params = {'code': '024681', 'policy_version': self.version}
+        for invalid in ({**params, 'recipient': 'other@example.com'}, {**params, 'code': '１２３４５６'},
+                        {**params, 'policy_version': 'b' * 32}):
+            with self.assertRaises(MailError):
+                self.sender.send_reset(invalid)
+        with patch('web.login_mail.subprocess.Popen', return_value=self.proc):
+            self.assertEqual(self.sender.send_reset(params), {'accepted': True})
+            message = BytesParser(policy=policy.default).parsebytes(self.proc.communicate.call_args.args[0])
+            self.assertEqual(message['To'], 'login@example.com')
+            self.assertIn('重置密码验证码', str(message['Subject']))
+            self.assertIn('024681', message.get_content())
+            with self.assertRaises(MailError):
+                self.sender.send_reset(params)
+            self.assertEqual(self.sender.send(params), {'accepted': True})
+        self.assertNotIn('024681', (self.home / 'state/reset-mail-rate.json').read_text())
+
     def test_fixed_recipient_lf_chinese_body_and_no_code_in_state_or_response(self):
         result, launch = self.send()
         self.assertEqual(result, {'accepted': True})

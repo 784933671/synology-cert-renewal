@@ -14,7 +14,8 @@ MAX_CODE_ATTEMPTS = 5
 
 
 class MfaError(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, retry_after=None):
+        self.retry_after = retry_after
         self.status, self.code, self.message = status, code, message
         super().__init__(message)
 
@@ -95,22 +96,29 @@ class EmailLoginMixin:
             connection.execute("UPDATE users SET auth_version=auth_version+1,email_login_required=? WHERE username=?", (int(enabled), username))
             connection.execute("DELETE FROM sessions")
             connection.execute("DELETE FROM login_challenges")
+            connection.execute("DELETE FROM password_resets")
             self._audit(connection, "email_login_enable" if enabled else "email_login_disable", True,
                         "邮箱登录验证已启用，原有会话已撤销" if enabled else "邮箱登录验证已通过私有终端停用，原有会话已撤销")
 
-    def _reserve_email(self, connection, username, ip, now):
+    def _reserve_email(self, connection, username, ip, now, *, prefix=""):
         buckets = (("all", 900, 40), ("all", 86400, 200),
                    ("user:" + digest(username), 900, 5), ("user:" + digest(username), 3600, 10),
                    ("user:" + digest(username), 86400, 20),
                    ("ip:" + digest(ip), 900, 10), ("ip:" + digest(ip), 86400, 40))
+        buckets = [(prefix + key, window, limit) for key, window, limit in buckets]
         connection.execute("DELETE FROM email_sends WHERE at<?", (now - 86400,))
-        recent = connection.execute("SELECT MAX(at) FROM email_sends WHERE bucket=?", ("user:" + digest(username),)).fetchone()[0]
-        if recent is not None and now < recent + RESEND_SECONDS:
+        recent = connection.execute("SELECT MAX(at) FROM email_sends WHERE bucket=?", (prefix + "user:" + digest(username),)).fetchone()[0]
+        if not prefix and recent is not None and now < recent + RESEND_SECONDS:
             raise MfaError(429, "rate_limited", "验证码已发送，请稍后再试")
+        retry_at = recent + RESEND_SECONDS if recent is not None else now
         for bucket, window, limit in buckets:
-            count = connection.execute("SELECT COUNT(*) FROM email_sends WHERE bucket=? AND at>?", (bucket, now - window)).fetchone()[0]
+            count, oldest = connection.execute("SELECT COUNT(*),MIN(at) FROM email_sends WHERE bucket=? AND at>?",
+                                               (bucket, now - window)).fetchone()
             if count >= limit:
-                raise MfaError(429, "rate_limited", "验证码发送过于频繁，请稍后重试")
+                retry_at = max(retry_at, oldest + window)
+        if retry_at > now:
+            raise MfaError(429, "rate_limited", "验证码发送过于频繁，请稍后重试",
+                           math.ceil(retry_at - now) if prefix else None)
         connection.executemany("INSERT INTO email_sends(bucket,at) VALUES(?,?)", [(bucket, now) for bucket in dict.fromkeys(item[0] for item in buckets)])
 
     def _code_mac(self, token, generation, code):

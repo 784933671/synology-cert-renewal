@@ -123,7 +123,7 @@ onUnmounted(() => {
 <template>
   <AConfigProvider :locale="zhCN" :theme="theme" :csp="{ nonce }" :wave="{ disabled: true }" :auto-insert-space-in-button="false">
   <div v-if="!ready" class="startup" role="status"><ASpin size="large" /><p>正在连接证书管理服务…</p></div>
-  <LoginView v-else-if="!session" :busy="busy" :error="error" :challenge="challenge" :expires-in="expiresIn" :resend-after="resendAfter" :recovery-required="recoveryRequired" @login="login" @verify="verify" @resend="resend" @cancel="cancel" @recover="restore" />
+  <LoginView v-else-if="!session" :busy="busy" :error="error" :challenge="challenge" :expires-in="expiresIn" :resend-after="resendAfter" :recovery-required="recoveryRequired" @login="login" @verify="verify" @resend="resend" @cancel="cancel" @recover="restore" @clear-error="error = ''" />
   <AppShell
     v-else
     :page="page"

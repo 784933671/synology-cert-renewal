@@ -1,6 +1,6 @@
 # 群晖证书管家 Docker 管理层
 
-中文 Vue 3 + Ant Design Vue 4.2.6 页面，采用蓝白侧边导航、卡片、表单、表格与移动端抽屉导航，支持管理员密码与邮箱验证码登录、敏感操作二次验证、登录安全提醒、会话管理、接口防护、证书与 DNS 凭据配置、续期计划、立即申请新证书、成功/失败通知邮箱、访问模式切换、失败归档、操作审计和密码修改。
+中文 Vue 3 + Ant Design Vue 4.2.6 页面，采用蓝白侧边导航、卡片、表单、表格与移动端抽屉导航，支持管理员密码与邮箱验证码登录、邮箱找回密码、敏感操作二次验证、登录安全提醒、会话管理、接口防护、证书与 DNS 凭据配置、续期计划、立即申请新证书、成功/失败通知邮箱、访问模式切换、失败归档、操作审计和密码修改。
 
 推荐从完整源码包的根目录运行 `sudo sh setup.sh`，首次安装与保留配置升级使用同一入口。详见下方[一键安装与升级](#一键安装与升级)；高级分步入口继续保留。
 
@@ -16,7 +16,7 @@
 
 Docker 运行前端和管理 API。证书签发、DSM 导入及通知继续使用本机执行器和已绑定 DSM 任务（当前 NAS 原任务 7），保持原任务的恢复机制；容器不再建立第二套续期定时器。新设备由 DSM 分配任务编号，编号存于私有部署配置；已有安装保留原绑定和检查时间。无需在网页保存 DSM 管理员密码，也不需要关闭 DSM 双重验证。
 
-管理运行镜像使用固定摘要的官方 Python 3.12 Alpine 镜像，适用于当前支持的 x86_64 NAS。构建时由 APK 从 Alpine 3.25 稳定仓库安装签名包，要求 SQLite 至少为 3.54.1-r1，Kerberos 至少为 1.22.5-r0，BusyBox 及其子包至少为 1.38.0-r12。构建和镜像验收均检查实际 SQLite 版本，避免漏洞数据库尚未收录时漏掉 [SQLite FTS5 公告](https://github.com/CVEProject/cvelistV5/blob/main/cves/2026/119xxx/CVE-2026-119373.json)。该变化不升级 DSM 或其本机 Python。
+管理运行镜像固定官方 Python 3.12 Alpine 3.25 的 SHA-256 摘要，适用于当前支持的 x86_64 NAS。构建时由 apk 从对应稳定分支的签名仓库解析 SQLite、Kerberos 和 BusyBox 安全更新。sqlite-libs 至少为 3.54.1-r1，krb5-libs 至少为 1.22.5-r0，busybox、busybox-binsh 和 ssl_client 至少为 1.38.0-r12。仓库更新修订号时可安装更高版本，无需依赖 edge 仓库旧文件的下载地址。构建和镜像验收均检查实际 SQLite 版本，避免漏洞数据库尚未收录时漏掉 [SQLite FTS5 公告](https://github.com/CVEProject/cvelistV5/blob/main/cves/2026/119xxx/CVE-2026-119373.json)。该变化不升级 DSM 或其本机 Python。
 
 ## 访问模式与边界
 
@@ -318,11 +318,19 @@ sudo /usr/local/etc/rc.d/S99synology-cert-web.sh start
 
 项目模式下，上述 `start` 仅恢复主机监督，随后仍需在 Container Manager 项目中启动容器。
 
-忘记密码时，在 root 私有终端运行与初始化相同的 `docker run` 命令，将 `init` 替换为 `reset-password`，账号保持为已有管理员。重置后原会话及挑战撤销，下次登录仍需邮箱验证码并必须改密；邮箱绑定不变。不要重复执行 `prepare` 或删除登录数据来重置密码。
+### 忘记密码
+
+在登录页点击“忘记密码？”，输入管理员账号，再输入登录邮箱收到的 6 位重置密码验证码。仅已启用邮箱登录并至少成功验证过一次的账号可以使用。页面不显示收件人，也不提示账号是否存在。未收到时请检查账号、垃圾邮件和 DSM 发信配置，或在下方私有终端恢复。
+
+验证码最长有效 5 分钟，60 秒后可重发，重发立即替换本轮旧码。累计错误 5 次、换网或超过 10 分钟需要重新申请。验证码验证成功后，请在 2 分钟内输入两次新密码。密码须为 12～128 个字符，不能与原密码相同。返回登录可取消当前验证。刷新页面后需重新申请。
+
+重置成功后旧会话和待验证请求失效，请用新密码和新的登录验证码登录。重置操作不会自动登录、改动邮箱绑定、修改证书或触发续期。登录、敏感操作和密码找回各自使用独立的发信额度。收到非本人申请的重置验证码时，请勿转发，单独申请验证码不会修改密码。
+
+忘记密码且无法使用邮箱找回时，在 root 私有终端运行与初始化相同的 `docker run` 命令，将 `init` 替换为 `reset-password`，账号保持为已有管理员。重置后原会话及挑战撤销，下次登录仍需邮箱验证码并必须改密；邮箱绑定不变。不要重复执行 `prepare` 或删除登录数据来重置密码。
 
 邮箱不可用时先修复 DSM 发信配置；需要更换收件人时，按“绑定登录邮箱”重新生成版本并更新两处。必须临时停用邮箱验证时，仅可在私有终端使用同一隔离容器执行 `python -m web.backend disable-email-login --username admin`，不能通过网页停用。该命令会撤销旧会话及挑战并记录审计，此后账号恢复密码登录；完成恢复后重新执行 `enable-email-login`，确认密码步骤不签发完整会话及实际收信成功。
 
-部署配置 `deployment.json`、`deployment.env`、主机 `web/login-email.json`、`state/login-mail-rate.json`、`state/manual-renewal.json` 以及 `data`、`tls`、`access` 只在 NAS 保存，不提交仓库。备份时需要保护登录数据库、邮箱绑定策略与 TLS 私钥，保留发送限流和手动申请记录。DSM 升级或网络地址变更后复查桥接、访问策略及实际生效模式、INPUT 规则、域名解析、原任务和内外网访问。不要仅以容器 Running 状态作为验收结论。
+部署配置 `deployment.json`、`deployment.env`、主机 `web/login-email.json`、`state/login-mail-rate.json`、`state/reset-mail-rate.json`、`state/manual-renewal.json` 以及 `data`、`tls`、`access` 只在 NAS 保存，不提交仓库。备份时需要保护登录数据库、邮箱绑定策略与 TLS 私钥，保留发送限流和手动申请记录。DSM 升级或网络地址变更后复查桥接、访问策略及实际生效模式、INPUT 规则、域名解析、原任务和内外网访问。不要仅以容器 Running 状态作为验收结论。
 
 ## 验证
 
@@ -336,7 +344,7 @@ npm 报告所有严重级别，中危及以上漏洞导致失败；Python 运行
 
 工作流只授予仓库读取权限，Action 使用完整提交摘要，Python 扫描工具和项目依赖使用哈希锁文件；不读取 NAS 凭据、不连接 NAS、不自动部署、不自动申请证书。Dependabot 每周检查 npm、Python、Docker 基础镜像及 Actions 更新并创建更新请求，不自动合并。Python `.in` 和带哈希 `.txt` 应同步生成并验证；无法生成正确哈希的更新不能合并。
 
-前端使用 Vite 8.3.8，锁文件更新了 semver 和 ws。测试工具链的依赖覆盖限定在 `@vue/test-utils@2.5.1 → js-beautify@2.0.3`：使用 `glob@14.0.9`，并将该 glob 与 `editorconfig@3.0.2` 消费的 minimatch 固定为 `11.0.21`；不覆盖其他依赖链。跨主版本兼容性由取消扫描、复杂模式匹配、EditorConfig/格式化 CLI 和 Vue 组件交互回归验证。版本限定的 override 需在上游工具更新时重新评估，兼容版本已包含修复后应移除并重跑全部检查。最终运行镜像只包含构建后的静态页面和 Python API，不包含这些 Node 测试工具。依据：[glob 公告](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)、[minimatch 公告](https://github.com/advisories/GHSA-g3hv-75wg-m249)。扫描结果只反映所用漏洞数据库当时的已知问题，不保证不存在未披露漏洞。
+前端构建使用 Vite 8.3.8。针对测试工具链 `@vue/test-utils@2.5.1 → js-beautify@2.0.3`，定向使用 `glob@14.0.9`，并将该 glob 和 `editorconfig@3.0.2` 消费的 minimatch 固定为 `11.0.21`。锁文件同时更新 semver 和 ws。升级时需验证遍历取消、模式展开上限和超限拒绝、EditorConfig 与格式化 CLI 兼容性及 Vue 交互。上游工具升级后应重新评估版本覆盖。最终运行镜像只包含构建后的静态页面和 Python API，不包含这些 Node 测试工具。依据：[glob 公告](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4)、[minimatch 公告](https://github.com/advisories/GHSA-g3hv-75wg-m249)。扫描结果只反映所用漏洞数据库当时的已知问题，不保证不存在未披露漏洞。
 
 以下本机验证不连接真实 DNSPod 或证书机构：
 

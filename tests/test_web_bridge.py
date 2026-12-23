@@ -986,6 +986,17 @@ class BridgeTests(unittest.TestCase):
                                ('status', {'path': '/etc/passwd'}), ('failures.get', {'id': 'x', 'path': '/'})]:
             self.assertEqual(self.request(method, params)['error']['code'], 'invalid_request')
 
+    def test_password_reset_mail_does_not_take_certificate_lock_or_touch_renewal(self):
+        params = {'code': '012345', 'policy_version': 'a' * 32}
+        before = self.read_config()
+        with self.bridge.controller().locked(), mock.patch.object(
+                self.bridge.login_mail, 'send_reset', return_value={'accepted': True}) as send:
+            self.assertEqual(self.request('auth.reset.send', params), {'ok': True, 'data': {'accepted': True}})
+            send.assert_called_once_with(params)
+        self.assertEqual(self.read_config(), before)
+        self.assertEqual(self.scheduler.runs, 0)
+        self.assertEqual(self.scheduler.writes, [])
+
     def test_login_mail_rpc_is_independent_of_certificate_lock_and_redacts_errors(self):
         params = {'code': '123456', 'policy_version': 'a' * 32}
         controller = self.bridge.controller()

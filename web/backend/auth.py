@@ -14,7 +14,8 @@ from pathlib import Path
 
 from .abuse import AbuseMixin
 from .mfa import EmailLoginMixin, MfaError, masked_email
-from .security import SecurityMixin
+from .security import SecurityMixin, address, device_kind
+from .recovery import ResetMixin
 
 IDLE_SECONDS = 30 * 60
 ABSOLUTE_SECONDS = 8 * 60 * 60
@@ -53,7 +54,7 @@ def token_hash(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-class AuthStore(AbuseMixin, SecurityMixin, EmailLoginMixin):
+class AuthStore(AbuseMixin, SecurityMixin, EmailLoginMixin, ResetMixin):
     def __init__(self, directory: Path, clock=time.time):
         self.clock = clock
         self.lock = threading.RLock()
@@ -86,6 +87,7 @@ class AuthStore(AbuseMixin, SecurityMixin, EmailLoginMixin):
                     action TEXT NOT NULL, success INTEGER NOT NULL, message TEXT NOT NULL);
             """)
             self._email_schema(connection)
+            self._reset_schema(connection)
             self._security_schema(connection)
             self._abuse_schema(connection)
         self.dummy_hash = password_hash(secrets.token_urlsafe(32))
@@ -121,6 +123,7 @@ class AuthStore(AbuseMixin, SecurityMixin, EmailLoginMixin):
                 connection.execute("INSERT INTO users(username,password_hash,must_change) VALUES (?, ?, 1)", (username, hashed))
             connection.execute("DELETE FROM sessions")
             connection.execute("DELETE FROM login_challenges")
+            connection.execute("DELETE FROM password_resets")
             connection.execute("DELETE FROM attempts")
         self.audit("password_reset" if reset else "initialize", True, "管理员密码已重置" if reset else "管理员已初始化")
 
@@ -242,7 +245,29 @@ class AuthStore(AbuseMixin, SecurityMixin, EmailLoginMixin):
                 return None
             connection.execute("DELETE FROM sessions WHERE username=?", (username,))
             connection.execute("DELETE FROM login_challenges WHERE username=?", (username,))
+            connection.execute("DELETE FROM password_resets WHERE username=?", (username,))
             return self._new_session(connection, username, auth_level, policy_version)
+
+    def complete_reset(self, token, ip, new_password, agent=""):
+        if not valid_password(new_password) or re.search(r"[\x00-\x1f\x7f]", new_password):
+            raise MfaError(400, "invalid_password", "新密码须为 12～128 个字符且不能包含控制字符")
+        with self.transaction() as connection:
+            _, user, _ = self._reset_context(connection, token, ip, verified=True)
+        if verify_password(new_password, user["password_hash"]):
+            raise MfaError(400, "invalid_password", "新密码不能与原密码相同")
+        hashed = password_hash(new_password)
+        # 密码计算期间可能发生并发重置、终端恢复或邮箱策略变更，写入前再次核验授权。
+        with self.transaction() as connection:
+            row, _, policy = self._reset_context(connection, token, ip, verified=True)
+            username = row["username"]
+            connection.execute("UPDATE users SET password_hash=?,must_change=0,auth_version=auth_version+1 WHERE username=?",
+                               (hashed, username))
+            connection.execute("DELETE FROM stepup_challenges WHERE session_hash IN "
+                               "(SELECT token_hash FROM sessions WHERE username=?)", (username,))
+            for table in ("sessions", "login_challenges", "password_resets"):
+                connection.execute(f"DELETE FROM {table} WHERE username=?", (username,))
+            self._audit(connection, "password_recovered", True, "已通过登录邮箱重置密码，原有会话已撤销")
+            self._queue_alert(connection, username, policy, "security_change", address(ip), device_kind(agent))
 
     def audit(self, action, success, message):
         with self.transaction() as connection:

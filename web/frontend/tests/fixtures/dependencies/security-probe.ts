@@ -62,13 +62,14 @@ function checkMinimatch() {
   })
   // 6 段恰好展开为 64 项，新版对超限展开抛出 RangeError。
   const matcher = expand(6)
+  assert.equal(matcher.set.length, 64)
   assert.throws(() => expand(7), RangeError)
-  assert.throws(() => expand(8), RangeError)
+  assert.throws(() => expand(8), { name: 'RangeError', message: /too many patterns/ })
   const ordinary = new Minimatch('**/../a/b/**/../c/d', { optimizationLevel: 2 })
   assert.equal(ordinary.match('../a/b/../c/d'), true)
   assert.equal(ordinary.match('x/a/b/y/c/d'), true)
   assert.equal(ordinary.match('x/a/b/y/c/e'), false)
-  process.stdout.write(JSON.stringify({ parts: matcher.set.length }) + '\n')
+  process.stdout.write(JSON.stringify({ parts: matcher.set.length, rejected: true }) + '\n')
 }
 
 try {

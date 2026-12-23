@@ -90,7 +90,7 @@ class LoginMailer:
         return policy['recipient']
 
     def reserve(self, policy_version, purpose='login'):
-        if purpose not in ('login', 'stepup'):
+        if purpose not in ('login', 'stepup', 'reset'):
             raise MailError('验证码用途无效')
         with self.locked(purpose):
             recipient = self.recipient(policy_version)
@@ -108,14 +108,25 @@ class LoginMailer:
             self.write(path, {'attempts': recent + [now]})
             return recipient
 
+    def send_reset(self, params):
+        return self._send_code(params, 'reset')
+
     def send(self, params):
+        return self._send_code(params, 'login')
+
+    def _send_code(self, params, purpose):
         if (not isinstance(params, dict) or set(params) != {'code', 'policy_version'}
                 or not isinstance(params['code'], str) or not re.fullmatch(r'[0-9]{6}', params['code'])
                 or not isinstance(params['policy_version'], str)
                 or not POLICY_VERSION.fullmatch(params['policy_version'])):
             raise MailError('验证码邮件请求无效')
         try:
-            recipient = self.reserve(params['policy_version'])
+            recipient = self.reserve(params['policy_version'], purpose)
+            if purpose == 'reset':
+                return self.deliver(recipient, '重置密码验证码',
+                                    '您的重置密码验证码：{}\n\n验证码最长 5 分钟内有效，仅可使用一次。\n'
+                                    '请仅在证书管家的忘记密码页面输入，不要转发给他人。\n'
+                                    '若不是您本人发起，请忽略此邮件，原密码不会因此改变。\n'.format(params['code']))
             return self.deliver(recipient, '管理页登录验证码',
                                 '您的登录验证码：{}\n\n验证码有效期为 5 分钟，仅可使用一次。\n'
                                 '请仅在证书管家登录页面输入，不要转发给他人。\n'

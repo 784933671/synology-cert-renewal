@@ -11,6 +11,7 @@ const { data, loading, error, reload } = useResource<{ items: AuditItem[] }>('/a
 const rows = computed(() => data.value?.items.map((item, index) => ({ ...item, key: `${item.at}-${index}` })) || [])
 const actions: Record<string, string> = {
   initialize: '初始化管理员', password_reset: '重置管理员密码', login: '登录', logout: '退出登录',
+  password_reset_send: '发送重置密码验证码', password_reset_verify: '验证找回密码邮箱', password_recovered: '邮箱重置密码',
   password: '修改密码', 'password.change': '修改密码', 'settings.update': '更新配置',
   'monitor.update': '修改预警设置',
   'stepup.send': '发送操作验证码', 'stepup.verify': '敏感操作二次验证',
